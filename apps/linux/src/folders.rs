@@ -1,4 +1,4 @@
-use super::{ReviewView, Update, refresh, run_job};
+use super::{ReviewView, Update, run_job};
 use adw::prelude::*;
 use gtk::glib;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -31,34 +31,13 @@ pub fn folder_path(folder: &Folder) -> PathBuf {
     PathBuf::from(std::ffi::OsString::from_vec(folder.path.clone()))
 }
 
-pub fn current_folder(view: &ReviewView) -> Option<Folder> {
-    let index = view.folder_list.selected_row()?.index().checked_sub(1)?;
-    usize::try_from(index)
-        .ok()
-        .and_then(|index| view.folders.borrow().get(index).cloned())
-}
-
 pub fn render(view: &Rc<ReviewView>, folders: Vec<Folder>) {
-    let previous = current_folder(view).map(|folder| folder.path);
-    view.rebuilding_folders.set(true);
+    view.syncing_folder_checks.set(true);
     while let Some(row) = view.folder_list.first_child() {
         view.folder_list.remove(&row);
     }
-    let all = gtk::Label::builder()
-        .label("All Folders")
-        .xalign(0.0)
-        .margin_start(8)
-        .margin_end(8)
-        .margin_top(8)
-        .margin_bottom(8)
-        .build();
-    view.folder_list.append(&all);
 
-    let mut selected_index = 0;
-    for (index, folder) in folders.iter().enumerate() {
-        if previous.as_ref() == Some(&folder.path) {
-            selected_index = index as i32 + 1;
-        }
+    for folder in &folders {
         let path = folder_path(folder);
         let label = folder.label.clone().unwrap_or_else(|| {
             path.file_name()
@@ -87,6 +66,23 @@ pub fn render(view: &Rc<ReviewView>, folders: Vec<Folder>) {
         row.set_tooltip_text(Some(&path.to_string_lossy()));
         row.append(&check);
         row.append(&name);
+        if folder.label.is_none() {
+            let remove = gtk::Button::builder()
+                .icon_name("list-remove-symbolic")
+                .valign(gtk::Align::Center)
+                .tooltip_text("Remove folder from Unclutter")
+                .css_classes(["flat"])
+                .build();
+            remove.update_property(&[gtk::accessible::Property::Label(&format!("Remove {label}"))]);
+            let weak_view = Rc::downgrade(view);
+            let path = folder.path.clone();
+            remove.connect_clicked(move |_| {
+                if let Some(view) = weak_view.upgrade() {
+                    remove_folder(&view, path.clone());
+                }
+            });
+            row.append(&remove);
+        }
         view.folder_list.append(&row);
 
         let weak_view = Rc::downgrade(view);
@@ -97,20 +93,26 @@ pub fn render(view: &Rc<ReviewView>, folders: Vec<Folder>) {
             }
         });
     }
+    let checked = folders.iter().filter(|folder| folder.enabled).count();
+    view.select_folders
+        .set_active(checked > 0 && checked == folders.len());
+    view.select_folders
+        .set_inconsistent(checked > 0 && checked < folders.len());
     view.folders.replace(folders);
-    view.folder_list
-        .select_row(view.folder_list.row_at_index(selected_index).as_ref());
-    view.rebuilding_folders.set(false);
+    view.syncing_folder_checks.set(false);
 }
 
-pub fn connect_navigation(view: &Rc<ReviewView>) {
+pub fn connect_select_all(view: &Rc<ReviewView>) {
     let weak_view = Rc::downgrade(view);
-    view.folder_list.connect_row_selected(move |_, row| {
+    view.select_folders.connect_toggled(move |check| {
         if let Some(view) = weak_view.upgrade()
-            && row.is_some()
-            && !view.rebuilding_folders.get()
+            && !view.syncing_folder_checks.get()
         {
-            refresh(&view);
+            let enabled = check.is_active();
+            run_job(&view, "Saving folders…", move |state, _| {
+                state.set_all_folders_enabled(enabled)?;
+                Ok(Update::Folders(state.folders()?))
+            });
         }
     });
 }
@@ -120,8 +122,10 @@ pub fn choose(window: &adw::ApplicationWindow, view: &Rc<ReviewView>) {
         .title("Add a Folder to Review")
         .modal(true)
         .build();
-    if let Some(folder) = current_folder(view) {
-        dialog.set_initial_folder(Some(&gio::File::for_path(folder_path(&folder))));
+    if let Some(path) =
+        glib::user_special_dir(glib::UserDirectory::Downloads).filter(|path| path.is_dir())
+    {
+        dialog.set_initial_folder(Some(&gio::File::for_path(path)));
     }
 
     let weak_view = Rc::downgrade(view);
@@ -150,4 +154,127 @@ fn set_enabled(view: &Rc<ReviewView>, path: Vec<u8>, enabled: bool) {
         state.set_folder_enabled(&path, enabled)?;
         Ok(Update::Folders(state.folders()?))
     });
+}
+
+fn remove_folder(view: &Rc<ReviewView>, path: Vec<u8>) {
+    run_job(view, "Removing folder…", move |state, _| {
+        state.remove_added_folder(&path)?;
+        Ok(Update::Folders(state.folders()?))
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{build_window, open_state};
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    #[gtk::test]
+    #[ignore = "requires a GTK display"]
+    fn sidebar_select_all_resize_and_remove_update_the_saved_folder_list() {
+        adw::init().unwrap();
+        let root = TempFolder(
+            glib::mkdtemp(std::env::temp_dir().join("unclutter-sidebar-XXXXXX")).unwrap(),
+        );
+        let defaults: Vec<_> = ["Downloads", "Screenshots"]
+            .into_iter()
+            .map(|label| {
+                let path = root.0.join(label);
+                fs::create_dir(&path).unwrap();
+                Folder {
+                    path: path.into_os_string().into_vec(),
+                    label: Some(label.into()),
+                    enabled: false,
+                }
+            })
+            .collect();
+        let added = root.0.join("Added");
+        fs::create_dir(&added).unwrap();
+        let file = added.join("keep-on-disk.txt");
+        fs::write(&file, "example").unwrap();
+
+        let database = root.0.join("state.sqlite3");
+        open_state(&database)
+            .unwrap()
+            .set_folder_enabled(added.as_os_str().as_bytes(), false)
+            .unwrap();
+        let app = adw::Application::builder()
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = build_window(&app, database.clone(), defaults);
+
+        let paned = window
+            .content()
+            .unwrap()
+            .last_child()
+            .and_downcast::<gtk::Paned>()
+            .unwrap();
+        let sidebar = paned.start_child().unwrap();
+        let select_all = sidebar
+            .first_child()
+            .and_downcast::<gtk::CheckButton>()
+            .unwrap();
+        let scroll = sidebar
+            .last_child()
+            .and_downcast::<gtk::ScrolledWindow>()
+            .unwrap();
+        let list = scroll
+            .child()
+            .and_downcast::<gtk::Viewport>()
+            .unwrap()
+            .child()
+            .and_downcast::<gtk::ListBox>()
+            .unwrap();
+
+        wait_until(|| sidebar.width() >= 270);
+        let before = sidebar.width();
+        paned.set_position(320);
+        wait_until(|| sidebar.width() > before);
+
+        select_all.set_active(true);
+        wait_until(|| select_all.is_sensitive());
+        let list_in_db = || open_state(&database).unwrap().folders().unwrap();
+        assert!(list_in_db().iter().all(|folder| folder.enabled));
+
+        let remove = list
+            .row_at_index(2)
+            .unwrap()
+            .child()
+            .unwrap()
+            .last_child()
+            .and_downcast::<gtk::Button>()
+            .unwrap();
+        remove.emit_clicked();
+        wait_until(|| select_all.is_sensitive());
+        assert_eq!(list_in_db().len(), 2);
+        assert_eq!(fs::read_to_string(file).unwrap(), "example");
+
+        select_all.set_active(false);
+        wait_until(|| select_all.is_sensitive());
+        assert!(list_in_db().iter().all(|folder| !folder.enabled));
+        window.close();
+    }
+
+    fn wait_until(ready: impl Fn() -> bool) {
+        let context = glib::MainContext::default();
+        let start = Instant::now();
+        while !ready() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "GTK operation did not finish"
+            );
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    struct TempFolder(PathBuf);
+
+    impl Drop for TempFolder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 }

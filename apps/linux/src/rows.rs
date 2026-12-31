@@ -1,11 +1,57 @@
 use adw::prelude::*;
 use gtk::glib;
+use std::cell::Cell;
+use std::rc::Rc;
 use unclutter_core::ReviewFile;
+use unclutter_platform_linux::TrashTarget;
+
+const CHECKBOX_INSET: i32 = 6;
+const LIST_ROW_PADDING: i32 = 2;
 
 pub struct QueueRow {
     pub file: ReviewFile,
     pub label: String,
     pub tooltip: String,
+    pub trash_target: Option<TrashTarget>,
+}
+
+pub fn select_all_checkbox(selection: &gtk::MultiSelection) -> gtk::CheckButton {
+    let check = gtk::CheckButton::builder()
+        .label("Select All")
+        .halign(gtk::Align::Start)
+        .margin_start(CHECKBOX_INSET + LIST_ROW_PADDING)
+        .build();
+    let syncing = Rc::new(Cell::new(false));
+    let weak_check = check.downgrade();
+    let syncing_selection = syncing.clone();
+    let sync = move |selection: &gtk::MultiSelection| {
+        if let Some(check) = weak_check.upgrade() {
+            let selected = selection.selection().size();
+            let total = u64::from(selection.n_items());
+            syncing_selection.set(true);
+            check.set_active(selected > 0 && selected == total);
+            check.set_inconsistent(selected > 0 && selected < total);
+            syncing_selection.set(false);
+        }
+    };
+    sync(selection);
+    let sync_selection = sync.clone();
+    selection.connect_selection_changed(move |selection, _, _| sync_selection(selection));
+    selection.connect_items_changed(move |selection, _, _, _| sync(selection));
+
+    let weak_selection = selection.downgrade();
+    check.connect_toggled(move |check| {
+        if !syncing.get()
+            && let Some(selection) = weak_selection.upgrade()
+        {
+            if check.is_active() {
+                selection.select_all();
+            } else {
+                selection.unselect_all();
+            }
+        }
+    });
+    check
 }
 
 pub fn filename_list(selection: &gtk::MultiSelection) -> gtk::ListView {
@@ -20,7 +66,7 @@ pub fn filename_list(selection: &gtk::MultiSelection) -> gtk::ListView {
             .hexpand(true)
             .build();
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        row.set_margin_start(6);
+        row.set_margin_start(CHECKBOX_INSET);
         row.set_margin_end(8);
         row.set_margin_top(4);
         row.set_margin_bottom(4);
@@ -72,11 +118,11 @@ pub fn filename_list(selection: &gtk::MultiSelection) -> gtk::ListView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::toggle_select_all;
 
     #[gtk::test]
     #[ignore = "requires a GTK display"]
     fn row_checkboxes_share_selection_with_select_all() {
+        adw::init().unwrap();
         let model = gio::ListStore::new::<glib::BoxedAnyObject>();
         for (key, filename) in [(1, "first.txt"), (2, "second.txt")] {
             model.append(&glib::BoxedAnyObject::new(QueueRow {
@@ -86,20 +132,28 @@ mod tests {
                 },
                 label: filename.into(),
                 tooltip: filename.into(),
+                trash_target: None,
             }));
         }
         let selection = gtk::MultiSelection::new(Some(model));
+        let select_all = select_all_checkbox(&selection);
         let list = filename_list(&selection);
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        content.append(&select_all);
+        content.append(&list);
         let window = gtk::Window::builder()
             .default_width(300)
             .default_height(200)
-            .child(&list)
+            .child(&content)
             .build();
         window.present();
         let context = glib::MainContext::default();
         let start = std::time::Instant::now();
         let check = loop {
-            if let Some(check) = first_checkbox(list.upcast_ref()) {
+            if let Some(check) = first_checkbox(list.upcast_ref())
+                && check.width() > 0
+                && select_all.width() > 0
+            {
                 break check;
             }
             assert!(
@@ -109,12 +163,24 @@ mod tests {
             context.iteration(false);
         };
 
+        let header_bounds = select_all.compute_bounds(&content).unwrap();
+        let checkbox_bounds = check.compute_bounds(&content).unwrap();
+        assert!(
+            (header_bounds.x() - checkbox_bounds.x()).abs() < 2.0,
+            "header x = {}, row checkbox x = {}",
+            header_bounds.x(),
+            checkbox_bounds.x()
+        );
+        assert!(header_bounds.y() < checkbox_bounds.y());
+
         check.set_active(true);
         assert!(selection.is_selected(0));
         assert!(!selection.is_selected(1));
-        toggle_select_all(&selection);
+        assert!(select_all.is_inconsistent());
+        select_all.set_active(true);
         assert_eq!(selection.selection().size(), 2);
-        toggle_select_all(&selection);
+        assert!(!select_all.is_inconsistent());
+        select_all.set_active(false);
         assert_eq!(selection.selection().size(), 0);
         assert!(!check.is_active());
         window.close();

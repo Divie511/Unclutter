@@ -149,6 +149,20 @@ impl State {
         Ok(())
     }
 
+    pub fn set_all_folders_enabled(&self, enabled: bool) -> StateResult<()> {
+        self.db
+            .execute("UPDATE folders SET enabled = ?1", [enabled])?;
+        Ok(())
+    }
+
+    pub fn remove_added_folder(&self, path: &[u8]) -> StateResult<()> {
+        self.db.execute(
+            "DELETE FROM folders WHERE path = ?1 AND label IS NULL",
+            [path],
+        )?;
+        Ok(())
+    }
+
     pub fn folders(&self) -> StateResult<Vec<Folder>> {
         let mut query = self.db.prepare(
             "SELECT path, label, enabled FROM folders ORDER BY label IS NULL, label, rowid",

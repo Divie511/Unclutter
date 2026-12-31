@@ -12,6 +12,7 @@ use unclutter_platform_linux::scan_folder;
 
 mod folders;
 mod rows;
+mod trash;
 
 use rows::QueueRow;
 
@@ -24,7 +25,7 @@ fn main() -> glib::ExitCode {
             window.present();
             return;
         }
-        build_window(app);
+        build_window(app, database_path(), folders::defaults());
     });
     app.run()
 }
@@ -33,20 +34,23 @@ struct ReviewView {
     database: PathBuf,
     folders: RefCell<Vec<Folder>>,
     folder_list: gtk::ListBox,
-    sidebar: gtk::ScrolledWindow,
-    rebuilding_folders: Cell<bool>,
+    sidebar: gtk::Box,
+    syncing_folder_checks: Cell<bool>,
+    select_folders: gtk::CheckButton,
     task: RefCell<Option<gio::Cancellable>>,
+    confirming_trash: Cell<bool>,
     rows: gio::ListStore,
     choose: gtk::Button,
     refresh: gtk::Button,
     kept: gtk::ToggleButton,
     keep_now: gtk::Button,
     keep_always: gtk::Button,
+    trash: gtk::Button,
     forget: gtk::Button,
     age: gtk::SpinButton,
     keep_days: gtk::SpinButton,
     status: gtk::Label,
-    select_all: gtk::Button,
+    select_all: gtk::CheckButton,
     selection: gtk::MultiSelection,
 }
 
@@ -56,20 +60,26 @@ enum Update {
     Removed(Vec<ReviewFile>, String),
 }
 
-fn build_window(app: &adw::Application) {
-    let window = adw::ApplicationWindow::builder()
-        .application(app)
-        .title("Unclutter")
-        .default_width(820)
-        .default_height(450)
-        .build();
-
-    let database = std::env::var_os("XDG_STATE_HOME")
+fn database_path() -> PathBuf {
+    std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .unwrap_or_else(|| glib::home_dir().join(".local/state"))
-        .join("unclutter/state.sqlite3");
-    let defaults = folders::defaults();
+        .join("unclutter/state.sqlite3")
+}
+
+fn build_window(
+    app: &adw::Application,
+    database: PathBuf,
+    defaults: Vec<Folder>,
+) -> adw::ApplicationWindow {
+    let window = adw::ApplicationWindow::builder()
+        .application(app)
+        .title("Unclutter")
+        .default_width(900)
+        .default_height(450)
+        .build();
+
     let (settings, saved_folders, status) = match open_state(&database).and_then(|mut state| {
         state.seed_default_folders(&defaults)?;
         Ok((state.settings()?, state.folders()?))
@@ -87,34 +97,53 @@ fn build_window(app: &adw::Application) {
     };
     let rows = gio::ListStore::new::<glib::BoxedAnyObject>();
     let folder_list = gtk::ListBox::new();
+    folder_list.set_selection_mode(gtk::SelectionMode::None);
     folder_list.add_css_class("navigation-sidebar");
-    let sidebar = gtk::ScrolledWindow::builder()
-        .min_content_width(180)
+    let select_folders = gtk::CheckButton::builder()
+        .label("Select All")
+        .halign(gtk::Align::Start)
+        .margin_start(6)
+        .margin_top(8)
+        .margin_bottom(4)
+        .build();
+    select_folders.update_property(&[gtk::accessible::Property::Label("Select all folders")]);
+    let folder_scroll = gtk::ScrolledWindow::builder()
+        .vexpand(true)
         .hscrollbar_policy(gtk::PolicyType::Never)
         .child(&folder_list)
         .build();
+    let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    sidebar.set_width_request(190);
+    sidebar.append(&select_folders);
+    sidebar.append(&folder_scroll);
+
+    let selection = gtk::MultiSelection::new(Some(rows.clone()));
+    let select_all = rows::select_all_checkbox(&selection);
     let view = Rc::new(ReviewView {
         database,
         folders: RefCell::new(Vec::new()),
         folder_list,
         sidebar,
-        rebuilding_folders: Cell::new(false),
+        syncing_folder_checks: Cell::new(false),
+        select_folders,
         task: RefCell::new(None),
-        selection: gtk::MultiSelection::new(Some(rows.clone())),
+        confirming_trash: Cell::new(false),
+        selection,
         rows,
         choose: gtk::Button::with_label("Add Folder…"),
         refresh: gtk::Button::with_label("Refresh"),
         kept: gtk::ToggleButton::with_label("Kept Files"),
         keep_now: gtk::Button::with_label("Keep for Now"),
         keep_always: gtk::Button::with_label("Keep Permanently"),
+        trash: gtk::Button::with_label("Move to Trash"),
         forget: gtk::Button::with_label("Remove from Kept"),
         age: day_input(settings.review_days),
         keep_days: day_input(settings.keep_days),
         status: gtk::Label::new(Some(&status)),
-        select_all: gtk::Button::with_label("Select All"),
+        select_all,
     });
     folders::render(&view, saved_folders);
-    folders::connect_navigation(&view);
+    folders::connect_select_all(&view);
 
     view.status.set_wrap(true);
     view.status.set_xalign(0.0);
@@ -133,6 +162,7 @@ fn build_window(app: &adw::Application) {
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     actions.append(&view.keep_now);
     actions.append(&view.keep_always);
+    actions.append(&view.trash);
     actions.append(&view.forget);
 
     let scroll = gtk::ScrolledWindow::builder()
@@ -147,27 +177,24 @@ fn build_window(app: &adw::Application) {
     content.set_margin_start(12);
     content.append(&navigation);
     content.append(&timing);
-    let queue_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    view.status.set_hexpand(true);
-    view.select_all.set_valign(gtk::Align::Start);
-    queue_header.append(&view.status);
-    queue_header.append(&view.select_all);
-    content.append(&queue_header);
+    content.append(&view.status);
+    content.append(&view.select_all);
     content.append(&scroll);
     content.append(&actions);
 
     let layout = gtk::Box::new(gtk::Orientation::Vertical, 0);
     layout.append(&adw::HeaderBar::new());
-    let main = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    let sidebar_separator = gtk::Separator::new(gtk::Orientation::Vertical);
-    view.sidebar
-        .bind_property("visible", &sidebar_separator, "visible")
-        .sync_create()
+    let main = gtk::Paned::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .start_child(&view.sidebar)
+        .end_child(&content)
+        .resize_start_child(false)
+        .shrink_start_child(false)
+        .shrink_end_child(false)
+        .wide_handle(true)
+        .vexpand(true)
+        .position(270)
         .build();
-    main.append(&view.sidebar);
-    main.append(&sidebar_separator);
-    content.set_hexpand(true);
-    main.append(&content);
     layout.append(&main);
     window.set_content(Some(&layout));
 
@@ -202,13 +229,6 @@ fn build_window(app: &adw::Application) {
     });
 
     let weak_view = Rc::downgrade(&view);
-    view.select_all.connect_clicked(move |_| {
-        if let Some(view) = weak_view.upgrade() {
-            toggle_select_all(&view.selection);
-        }
-    });
-
-    let weak_view = Rc::downgrade(&view);
     view.keep_now.connect_clicked(move |_| {
         if let Some(view) = weak_view.upgrade() {
             keep_selection(&view, Keep::Temporary(read_days(&view.keep_days)));
@@ -219,6 +239,14 @@ fn build_window(app: &adw::Application) {
     view.keep_always.connect_clicked(move |_| {
         if let Some(view) = weak_view.upgrade() {
             keep_selection(&view, Keep::Permanent);
+        }
+    });
+
+    let weak_view = Rc::downgrade(&view);
+    let weak_window = window.downgrade();
+    view.trash.connect_clicked(move |_| {
+        if let (Some(window), Some(view)) = (weak_window.upgrade(), weak_view.upgrade()) {
+            trash::confirm(&window, &view);
         }
     });
 
@@ -246,6 +274,7 @@ fn build_window(app: &adw::Application) {
         glib::Propagation::Proceed
     });
     window.present();
+    window
 }
 
 fn day_input(value: NonZeroU16) -> gtk::SpinButton {
@@ -296,20 +325,13 @@ fn refresh(view: &Rc<ReviewView>) {
         return;
     }
     let settings = current_settings(view);
-    let scope = folders::current_folder(view);
     let checked: Vec<_> = view
         .folders
         .borrow()
         .iter()
-        .filter(|folder| {
-            folder.enabled && scope.as_ref().is_none_or(|scope| scope.path == folder.path)
-        })
+        .filter(|folder| folder.enabled)
         .map(folders::folder_path)
         .collect();
-    let title = scope
-        .as_ref()
-        .map(|folder| folders::folder_path(folder).display().to_string())
-        .unwrap_or_else(|| "All Folders".into());
     replace_rows(view, Vec::new());
     run_job(
         view,
@@ -317,12 +339,10 @@ fn refresh(view: &Rc<ReviewView>) {
         move |state, cancellable| {
             state.save_settings(&settings)?;
             if checked.is_empty() {
-                let status = if scope.is_some() {
-                    "Check this folder to review its files."
-                } else {
-                    "Check a folder to review older files."
-                };
-                return Ok(Update::Rows(Vec::new(), status.into()));
+                return Ok(Update::Rows(
+                    Vec::new(),
+                    "Check a folder to review older files.".into(),
+                ));
             }
 
             let scan_time = now()?;
@@ -334,15 +354,18 @@ fn refresh(view: &Rc<ReviewView>) {
                     return Err("The scan was cancelled.".into());
                 }
                 match scan_folder(&folder, cancellable) {
-                    Ok(scan) => {
+                    Ok(mut scan) => {
                         for file in scan
                             .files
                             .iter()
                             .filter_map(|observation| observation.file.as_ref())
                         {
-                            locations
-                                .entry(file.key.clone())
-                                .or_insert_with(|| folder.display().to_string());
+                            locations.entry(file.key.clone()).or_insert_with(|| {
+                                (
+                                    folder.display().to_string(),
+                                    scan.trash_targets.remove(&file.key),
+                                )
+                            });
                         }
                         files.extend(scan.files);
                         if let Some(error) = scan.interrupted {
@@ -363,7 +386,7 @@ fn refresh(view: &Rc<ReviewView>) {
 
             let queue = state.review(files, scan_time, settings.review_days)?;
             let mut status = format!(
-                "{title}\nFiles older than {} days: {}",
+                "Files older than {} days: {}",
                 settings.review_days,
                 queue.files.len()
             );
@@ -381,13 +404,14 @@ fn refresh(view: &Rc<ReviewView>) {
                 .files
                 .into_iter()
                 .map(|file| {
-                    let tooltip = match locations.remove(&file.key) {
-                        Some(folder) => format!("{}\n{folder}", file.filename),
-                        None => file.filename.clone(),
+                    let (tooltip, trash_target) = match locations.remove(&file.key) {
+                        Some((folder, target)) => (format!("{}\n{folder}", file.filename), target),
+                        None => (file.filename.clone(), None),
                     };
                     QueueRow {
                         label: file.filename.clone(),
                         tooltip,
+                        trash_target,
                         file,
                     }
                 })
@@ -414,6 +438,7 @@ fn kept_rows(state: &State, now: Duration) -> StateResult<Update> {
         let label = format!("{}  ·  {status}", file.filename);
         rows.push(QueueRow {
             tooltip: label.clone(),
+            trash_target: None,
             label,
             file,
         });
@@ -422,27 +447,20 @@ fn kept_rows(state: &State, now: Duration) -> StateResult<Update> {
     Ok(Update::Rows(rows, status))
 }
 
-fn selected_files(view: &ReviewView) -> Vec<ReviewFile> {
+fn selected_rows(view: &ReviewView) -> impl Iterator<Item = glib::BoxedAnyObject> + '_ {
     let selected = view.selection.selection();
-    (0..selected.size())
-        .filter_map(|index| {
-            let position = selected.nth(index as u32);
-            let object = view
-                .rows
-                .item(position)
-                .and_downcast::<glib::BoxedAnyObject>()?;
-            let file = object.borrow::<QueueRow>().file.clone();
-            Some(file)
-        })
-        .collect()
+    (0..selected.size()).filter_map(move |index| {
+        let position = selected.nth(index as u32);
+        view.rows
+            .item(position)
+            .and_downcast::<glib::BoxedAnyObject>()
+    })
 }
 
-fn toggle_select_all(selection: &gtk::MultiSelection) {
-    if selection.selection().size() == u64::from(selection.n_items()) {
-        selection.unselect_all();
-    } else {
-        selection.select_all();
-    }
+fn selected_files(view: &ReviewView) -> Vec<ReviewFile> {
+    selected_rows(view)
+        .map(|row| row.borrow::<QueueRow>().file.clone())
+        .collect()
 }
 
 fn keep_selection(view: &Rc<ReviewView>, keep: Keep) {
@@ -521,20 +539,15 @@ fn replace_rows(view: &ReviewView, rows: Vec<QueueRow>) {
 }
 
 fn update_controls(view: &ReviewView) {
-    let idle = view.task.borrow().is_none();
+    let idle = view.task.borrow().is_none() && !view.confirming_trash.get();
     let kept = view.kept.is_active();
-    let selected = view.selection.selection().size();
-    let all_selected = selected == u64::from(view.rows.n_items());
-    view.select_all.set_label(if all_selected && selected > 0 {
-        "Clear Selection"
-    } else {
-        "Select All"
-    });
+    let selected = view.selection.selection().size() > 0;
     view.select_all
         .set_sensitive(idle && view.rows.n_items() > 0);
     view.sidebar.set_visible(!kept);
-    view.folder_list.set_sensitive(idle);
-    let selected = selected > 0;
+    view.sidebar.set_sensitive(idle);
+    view.select_folders
+        .set_sensitive(!view.folders.borrow().is_empty());
     view.choose.set_sensitive(idle && !kept);
     view.refresh.set_sensitive(idle);
     view.kept.set_sensitive(idle);
@@ -542,8 +555,10 @@ fn update_controls(view: &ReviewView) {
     view.keep_days.set_sensitive(idle && !kept);
     view.keep_now.set_visible(!kept);
     view.keep_always.set_visible(!kept);
+    view.trash.set_visible(!kept);
     view.forget.set_visible(kept);
     view.keep_now.set_sensitive(idle && !kept && selected);
     view.keep_always.set_sensitive(idle && !kept && selected);
+    view.trash.set_sensitive(idle && !kept && selected);
     view.forget.set_sensitive(idle && kept && selected);
 }
