@@ -4,7 +4,7 @@ use std::time::Duration;
 
 mod state;
 
-pub use state::{Folder, Keep, Settings, State, StateResult};
+pub use state::{Folder, Keep, KeptFile, Settings, State, StateResult};
 
 pub const DEFAULT_REVIEW_DAYS: u16 = 30;
 pub const DEFAULT_KEEP_DAYS: u16 = 30;
@@ -14,6 +14,7 @@ pub const MAX_DAYS: u16 = 3650;
 pub struct ReviewFile {
     pub key: Vec<u8>,
     pub filename: String,
+    pub folder: Option<Vec<u8>>,
 }
 
 pub struct FileObservation {
@@ -77,6 +78,7 @@ mod tests {
             file: Some(ReviewFile {
                 key: filename.as_bytes().to_vec(),
                 filename: filename.into(),
+                folder: None,
             }),
             created_at,
         }

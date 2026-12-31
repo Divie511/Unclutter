@@ -1,0 +1,19 @@
+.unclutter-sidebar {
+    background-color: @sidebar_bg_color;
+    color: @sidebar_fg_color;
+}
+
+.unclutter-sidebar:backdrop {
+    background-color: @sidebar_backdrop_color;
+}
+
+.unclutter-content {
+    background-color: @view_bg_color;
+    color: @view_fg_color;
+}
+
+.unclutter-sidebar headerbar,
+.unclutter-content headerbar {
+    background-color: transparent;
+    box-shadow: none;
+}

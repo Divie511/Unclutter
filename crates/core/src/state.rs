@@ -36,6 +36,13 @@ pub enum Keep {
     Permanent,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct KeptFile {
+    pub file: ReviewFile,
+    pub expiry: Option<Duration>,
+    pub keep_days: Option<NonZeroU16>,
+}
+
 pub struct State {
     db: Connection,
 }
@@ -47,7 +54,7 @@ impl State {
 
     fn initialize(mut db: Connection) -> StateResult<Self> {
         db.busy_timeout(Duration::from_millis(750))?;
-        if db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? != 2 {
+        if db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? != 3 {
             let migration = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let version =
                 migration.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
@@ -68,7 +75,7 @@ impl State {
                         expiry INTEGER CHECK (expiry >= 0)
                     );",
                 )?,
-                1 | 2 => {}
+                1..=3 => {}
                 version => {
                     return Err(format!("Unsupported settings database version {version}.").into());
                 }
@@ -89,7 +96,16 @@ impl State {
                          ALTER TABLE settings DROP COLUMN folder;",
                     )?;
                 }
-                migration.pragma_update(None, "user_version", 2)?;
+            }
+            if version < 3 {
+                migration.execute_batch(
+                    "ALTER TABLE decisions ADD COLUMN folder BLOB;
+                     ALTER TABLE decisions ADD COLUMN keep_days INTEGER
+                         CHECK (keep_days BETWEEN 1 AND 3650);
+                     ALTER TABLE folders ADD COLUMN removed INTEGER NOT NULL DEFAULT 0
+                         CHECK (removed IN (0, 1));",
+                )?;
+                migration.pragma_update(None, "user_version", 3)?;
             }
             migration.commit()?;
         }
@@ -143,29 +159,38 @@ impl State {
     pub fn set_folder_enabled(&self, path: &[u8], enabled: bool) -> StateResult<()> {
         self.db.execute(
             "INSERT INTO folders (path, enabled) VALUES (?1, ?2)
-             ON CONFLICT (path) DO UPDATE SET enabled = excluded.enabled",
+             ON CONFLICT (path) DO UPDATE SET enabled = excluded.enabled, removed = 0",
             params![path, enabled],
         )?;
         Ok(())
     }
 
     pub fn set_all_folders_enabled(&self, enabled: bool) -> StateResult<()> {
-        self.db
-            .execute("UPDATE folders SET enabled = ?1", [enabled])?;
+        self.db.execute(
+            "UPDATE folders SET enabled = ?1 WHERE removed = 0",
+            [enabled],
+        )?;
         Ok(())
     }
 
-    pub fn remove_added_folder(&self, path: &[u8]) -> StateResult<()> {
-        self.db.execute(
+    pub fn remove_folder(&mut self, path: &[u8]) -> StateResult<()> {
+        let transaction = self.db.transaction()?;
+        transaction.execute(
             "DELETE FROM folders WHERE path = ?1 AND label IS NULL",
             [path],
         )?;
+        transaction.execute(
+            "UPDATE folders SET enabled = 0, removed = 1 WHERE path = ?1",
+            [path],
+        )?;
+        transaction.commit()?;
         Ok(())
     }
 
     pub fn folders(&self) -> StateResult<Vec<Folder>> {
         let mut query = self.db.prepare(
-            "SELECT path, label, enabled FROM folders ORDER BY label IS NULL, label, rowid",
+            "SELECT path, label, enabled FROM folders WHERE removed = 0
+             ORDER BY label IS NULL, label, rowid",
         )?;
         let folders = query
             .query_map([], |row| {
@@ -190,8 +215,11 @@ impl State {
         let mut observations = Vec::with_capacity(files.len());
         {
             let mut kept = transaction.prepare_cached(
-                "SELECT 1 FROM decisions WHERE file_key = ?1 AND (expiry IS NULL OR expiry > ?2)",
+                "SELECT folder IS NULL FROM decisions
+                 WHERE file_key = ?1 AND (expiry IS NULL OR expiry > ?2)",
             )?;
+            let mut locate_kept = transaction
+                .prepare_cached("UPDATE decisions SET folder = ?2 WHERE file_key = ?1")?;
             let mut first_seen =
                 transaction.prepare_cached("SELECT seen FROM first_seen WHERE file_key = ?1")?;
             let mut record_sighting = transaction
@@ -199,7 +227,13 @@ impl State {
 
             for mut observation in files {
                 if let Some(file) = observation.file.as_ref() {
-                    if kept.exists(params![file.key, now_us])? {
+                    if let Some(missing_folder) = kept
+                        .query_row(params![file.key, now_us], |row| row.get::<_, bool>(0))
+                        .optional()?
+                    {
+                        if missing_folder && let Some(folder) = &file.folder {
+                            locate_kept.execute(params![file.key, folder])?;
+                        }
                         continue;
                     }
                     if observation.created_at.is_none_or(|date| date > now) {
@@ -223,15 +257,15 @@ impl State {
     }
 
     pub fn keep(&mut self, files: &[ReviewFile], keep: Keep, now: Duration) -> StateResult<()> {
-        let expiry = match keep {
+        let (expiry, keep_days) = match keep {
             Keep::Temporary(days) => {
                 let days = checked_days(days.get())?;
                 let expiry = now
                     .checked_add(Duration::from_secs(u64::from(days.get()) * 86_400))
                     .ok_or("The keep duration exceeds the supported date range.")?;
-                Some(timestamp(expiry)?)
+                (Some(timestamp(expiry)?), Some(days.get()))
             }
-            Keep::Permanent => None,
+            Keep::Permanent => (None, None),
         };
         let transaction = self.db.transaction()?;
         if let Keep::Temporary(days) = keep {
@@ -242,32 +276,43 @@ impl State {
         }
         {
             let mut insert = transaction.prepare_cached(
-                "INSERT INTO decisions (file_key, filename, expiry) VALUES (?1, ?2, ?3)
-                 ON CONFLICT (file_key) DO UPDATE
-                 SET filename = excluded.filename, expiry = excluded.expiry",
+                "INSERT INTO decisions (file_key, filename, expiry, folder, keep_days)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (file_key) DO UPDATE SET filename = excluded.filename,
+                     expiry = excluded.expiry, folder = excluded.folder, keep_days = excluded.keep_days",
             )?;
             for file in files {
-                insert.execute(params![file.key, file.filename, expiry])?;
+                insert.execute(params![
+                    file.key,
+                    file.filename,
+                    expiry,
+                    file.folder,
+                    keep_days
+                ])?;
             }
         }
         transaction.commit()?;
         Ok(())
     }
 
-    pub fn kept_files(&self, now: Duration) -> StateResult<Vec<(ReviewFile, Option<Duration>)>> {
+    pub fn kept_files(&self, now: Duration) -> StateResult<Vec<KeptFile>> {
         let mut query = self.db.prepare(
-            "SELECT file_key, filename, expiry FROM decisions WHERE expiry IS NULL OR expiry > ?1
-             ORDER BY filename, file_key",
+            "SELECT file_key, filename, expiry, folder, keep_days
+             FROM decisions WHERE expiry IS NULL OR expiry > ?1
+             ORDER BY folder IS NULL, folder, expiry IS NULL, keep_days IS NULL, keep_days,
+                      expiry, filename COLLATE NOCASE, file_key",
         )?;
         let files = query
             .query_map([timestamp(now)?], |row| {
-                Ok((
-                    ReviewFile {
+                Ok(KeptFile {
+                    file: ReviewFile {
                         key: row.get(0)?,
                         filename: row.get(1)?,
+                        folder: row.get(3)?,
                     },
-                    row.get::<_, Option<u64>>(2)?.map(Duration::from_micros),
-                ))
+                    expiry: row.get::<_, Option<u64>>(2)?.map(Duration::from_micros),
+                    keep_days: row.get(4)?,
+                })
             })?
             .collect::<Result<_, _>>()?;
         Ok(files)
@@ -313,6 +358,7 @@ mod tests {
         ReviewFile {
             key: vec![key],
             filename: filename.into(),
+            folder: None,
         }
     }
 
@@ -348,6 +394,33 @@ mod tests {
     }
 
     #[test]
+    fn removed_defaults_stay_out_of_the_list_until_added_again() {
+        let mut state = State::open(Path::new(":memory:")).unwrap();
+        let downloads = Folder {
+            path: b"/downloads".to_vec(),
+            label: Some("Downloads".into()),
+            enabled: false,
+        };
+        state
+            .seed_default_folders(std::slice::from_ref(&downloads))
+            .unwrap();
+        state.remove_folder(&downloads.path).unwrap();
+        state
+            .seed_default_folders(std::slice::from_ref(&downloads))
+            .unwrap();
+        state.set_all_folders_enabled(true).unwrap();
+        assert!(state.folders().unwrap().is_empty());
+        state.set_folder_enabled(&downloads.path, true).unwrap();
+        assert_eq!(
+            state.folders().unwrap(),
+            [Folder {
+                enabled: true,
+                ..downloads
+            }]
+        );
+    }
+
+    #[test]
     fn migrates_the_previous_folder_without_changing_keep_decisions() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
@@ -359,7 +432,7 @@ mod tests {
              PRAGMA user_version = 1;",
         ).unwrap();
 
-        let state = State::initialize(db).unwrap();
+        let mut state = State::initialize(db).unwrap();
         assert_eq!(state.settings().unwrap().review_days, threshold(15));
         assert_eq!(state.settings().unwrap().keep_days, threshold(6));
         assert_eq!(
@@ -372,8 +445,46 @@ mod tests {
         );
         assert_eq!(
             state.kept_files(Duration::ZERO).unwrap(),
-            [(file(1, "file.txt"), None)]
+            [KeptFile {
+                file: file(1, "file.txt"),
+                expiry: None,
+                keep_days: None
+            }]
         );
+        let observed_file = ReviewFile {
+            folder: Some(b"/tmp".to_vec()),
+            ..file(1, "file.txt")
+        };
+        let review = state
+            .review(vec![observed(&observed_file, None)], days(1), threshold(30))
+            .unwrap();
+        assert!(review.files.is_empty());
+        assert_eq!(state.kept_files(days(1)).unwrap()[0].file, observed_file);
+    }
+
+    #[test]
+    fn kept_files_sort_by_folder_then_original_duration_with_permanent_last() {
+        let mut state = State::open(Path::new(":memory:")).unwrap();
+        for (key, name, folder, keep, recorded_day) in [
+            (1, "permanent", "/a", Keep::Permanent, 5),
+            (2, "long", "/a", Keep::Temporary(threshold(7)), 5),
+            (3, "short", "/a", Keep::Temporary(threshold(2)), 11),
+            (4, "second folder", "/b", Keep::Temporary(threshold(1)), 11),
+        ] {
+            let item = ReviewFile {
+                folder: Some(folder.as_bytes().to_vec()),
+                ..file(key, name)
+            };
+            state.keep(&[item], keep, days(recorded_day)).unwrap();
+        }
+        let kept = state.kept_files(days(11)).unwrap();
+        let order: Vec<_> = kept
+            .iter()
+            .map(|item| item.file.filename.as_str())
+            .collect();
+        assert_eq!(order, ["short", "long", "permanent", "second folder"]);
+        assert!(kept[0].expiry > kept[1].expiry);
+        assert_eq!(kept[0].keep_days, Some(threshold(2)));
     }
 
     #[test]
@@ -437,7 +548,11 @@ mod tests {
         assert_eq!(queue.files, [replacement]);
         assert_eq!(
             state.kept_files(days(100)).unwrap(),
-            [(original.clone(), None)]
+            [KeptFile {
+                file: original.clone(),
+                expiry: None,
+                keep_days: None
+            }]
         );
 
         state.forget_keeps(&[original]).unwrap();

@@ -155,6 +155,7 @@ pub fn scan_folder(
             ReviewFile {
                 key,
                 filename: info.display_name().into(),
+                folder: Some(folder.as_os_str().as_bytes().to_vec()),
             }
         });
         scan.files.push(FileObservation { file, created_at });
@@ -283,7 +284,7 @@ mod tests {
 
     #[test]
     fn reopens_saved_settings_and_keep_decisions_for_scanned_files() {
-        use unclutter_core::{Keep, State};
+        use unclutter_core::{Keep, KeptFile, State};
 
         let path = gio::glib::mkdtemp(std::env::temp_dir().join("unclutter-test-XXXXXX")).unwrap();
         let folder = TestFolder(path);
@@ -308,7 +309,14 @@ mod tests {
         let folders = state.folders().unwrap();
         assert_eq!(folders[0].path, downloads.as_os_str().as_bytes());
         assert!(folders[0].enabled);
-        assert_eq!(state.kept_files(Duration::ZERO).unwrap(), [(file, None)]);
+        assert_eq!(
+            state.kept_files(Duration::ZERO).unwrap(),
+            [KeptFile {
+                file,
+                expiry: None,
+                keep_days: None
+            }]
+        );
 
         // Birth-time keys survive a same-filesystem rename. The fallback key
         // deliberately requires the original path and unchanged metadata.

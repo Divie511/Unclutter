@@ -10,7 +10,7 @@ const LIST_ROW_PADDING: i32 = 2;
 
 pub struct QueueRow {
     pub file: ReviewFile,
-    pub label: String,
+    pub details: Option<String>,
     pub tooltip: String,
     pub trash_target: Option<TrashTarget>,
 }
@@ -65,13 +65,22 @@ pub fn filename_list(selection: &gtk::MultiSelection) -> gtk::ListView {
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .hexpand(true)
             .build();
+        let details = gtk::Label::builder()
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["caption", "dim-label"])
+            .build();
+        let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        text.set_hexpand(true);
+        text.append(&label);
+        text.append(&details);
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         row.set_margin_start(CHECKBOX_INSET);
         row.set_margin_end(8);
         row.set_margin_top(4);
         row.set_margin_bottom(4);
         row.append(&check);
-        row.append(&label);
+        row.append(&text);
         item.set_child(Some(&row));
 
         item.bind_property("selected", &check, "active")
@@ -104,8 +113,12 @@ pub fn filename_list(selection: &gtk::MultiSelection) -> gtk::ListView {
             .first_child()
             .and_downcast::<gtk::CheckButton>()
             .unwrap();
-        let label = content.last_child().and_downcast::<gtk::Label>().unwrap();
-        label.set_label(&row.label);
+        let text = content.last_child().and_downcast::<gtk::Box>().unwrap();
+        let label = text.first_child().and_downcast::<gtk::Label>().unwrap();
+        label.set_label(&row.file.filename);
+        let details = text.last_child().and_downcast::<gtk::Label>().unwrap();
+        details.set_label(row.details.as_deref().unwrap_or(""));
+        details.set_visible(row.details.is_some());
         content.set_tooltip_text(Some(&row.tooltip));
         check.update_property(&[gtk::accessible::Property::Label(&format!(
             "Select {}",
@@ -129,8 +142,9 @@ mod tests {
                 file: ReviewFile {
                     key: vec![key],
                     filename: filename.into(),
+                    folder: None,
                 },
-                label: filename.into(),
+                details: None,
                 tooltip: filename.into(),
                 trash_target: None,
             }));

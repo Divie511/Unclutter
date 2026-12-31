@@ -32,6 +32,7 @@ pub fn folder_path(folder: &Folder) -> PathBuf {
 }
 
 pub fn render(view: &Rc<ReviewView>, folders: Vec<Folder>) {
+    close_menu(view);
     view.syncing_folder_checks.set(true);
     while let Some(row) = view.folder_list.first_child() {
         view.folder_list.remove(&row);
@@ -83,6 +84,15 @@ pub fn render(view: &Rc<ReviewView>, folders: Vec<Folder>) {
             });
             row.append(&remove);
         }
+        let context_click = gtk::GestureClick::builder().button(3).build();
+        let path = folder.path.clone();
+        let weak_view = Rc::downgrade(view);
+        context_click.connect_pressed(move |gesture, _, x, y| {
+            if let (Some(view), Some(anchor)) = (weak_view.upgrade(), gesture.widget()) {
+                folder_menu(&view, &anchor, &path, x, y);
+            }
+        });
+        row.add_controller(context_click);
         view.folder_list.append(&row);
 
         let weak_view = Rc::downgrade(view);
@@ -156,9 +166,52 @@ fn set_enabled(view: &Rc<ReviewView>, path: Vec<u8>, enabled: bool) {
     });
 }
 
+fn folder_menu(view: &Rc<ReviewView>, anchor: &gtk::Widget, path: &[u8], x: f64, y: f64) {
+    close_menu(view);
+    let menu = gio::Menu::new();
+    menu.append(Some("Remove from List"), Some("folder.remove"));
+    let popover = gtk::PopoverMenu::from_model(Some(&menu));
+    popover.set_has_arrow(false);
+    popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+
+    let actions = gio::SimpleActionGroup::new();
+    let remove = gio::SimpleAction::new("remove", None);
+    let path = path.to_vec();
+    let weak_view = Rc::downgrade(view);
+    let weak_popover = popover.downgrade();
+    remove.connect_activate(move |_, _| {
+        if let Some(popover) = weak_popover.upgrade() {
+            popover.popdown();
+        }
+        if let Some(view) = weak_view.upgrade() {
+            remove_folder(&view, path.clone());
+        }
+    });
+    actions.add_action(&remove);
+    popover.insert_action_group("folder", Some(&actions));
+
+    popover.connect_closed(|popover| {
+        if popover.parent().is_some() {
+            popover.unparent();
+        }
+    });
+    popover.set_parent(anchor);
+    popover.popup();
+    view.folder_menu.replace(Some(popover));
+}
+
+pub fn close_menu(view: &ReviewView) {
+    if let Some(popover) = view.folder_menu.take() {
+        popover.popdown();
+        if popover.parent().is_some() {
+            popover.unparent();
+        }
+    }
+}
+
 fn remove_folder(view: &Rc<ReviewView>, path: Vec<u8>) {
     run_job(view, "Removing folder…", move |state, _| {
-        state.remove_added_folder(&path)?;
+        state.remove_folder(&path)?;
         Ok(Update::Folders(state.folders()?))
     });
 }
@@ -205,18 +258,23 @@ mod tests {
         app.register(gio::Cancellable::NONE).unwrap();
         let window = build_window(&app, database.clone(), defaults);
 
-        let paned = window
-            .content()
-            .unwrap()
-            .last_child()
-            .and_downcast::<gtk::Paned>()
+        let paned = window.content().and_downcast::<gtk::Paned>().unwrap();
+        let sidebar = paned
+            .start_child()
+            .and_downcast::<adw::ToolbarView>()
             .unwrap();
-        let sidebar = paned.start_child().unwrap();
-        let select_all = sidebar
+        assert!(
+            paned
+                .end_child()
+                .and_downcast::<adw::ToolbarView>()
+                .is_some()
+        );
+        let sidebar_body = sidebar.content().unwrap();
+        let select_all = sidebar_body
             .first_child()
             .and_downcast::<gtk::CheckButton>()
             .unwrap();
-        let scroll = sidebar
+        let scroll = sidebar_body
             .last_child()
             .and_downcast::<gtk::ScrolledWindow>()
             .unwrap();
@@ -238,15 +296,25 @@ mod tests {
         let list_in_db = || open_state(&database).unwrap().folders().unwrap();
         assert!(list_in_db().iter().all(|folder| folder.enabled));
 
-        let remove = list
-            .row_at_index(2)
-            .unwrap()
-            .child()
-            .unwrap()
-            .last_child()
-            .and_downcast::<gtk::Button>()
+        let added_row = list.row_at_index(2).unwrap().child().unwrap();
+        assert!(
+            added_row
+                .last_child()
+                .and_downcast::<gtk::Button>()
+                .is_some()
+        );
+        let context_click = added_row
+            .observe_controllers()
+            .iter::<glib::Object>()
+            .filter_map(|controller| controller.ok().and_downcast::<gtk::GestureClick>())
+            .find(|gesture| gesture.button() == 3)
             .unwrap();
-        remove.emit_clicked();
+        context_click.emit_by_name::<()>("pressed", &[&1i32, &12f64, &12f64]);
+        let menu = added_row
+            .last_child()
+            .and_downcast::<gtk::PopoverMenu>()
+            .unwrap();
+        menu.activate_action("folder.remove", None).unwrap();
         wait_until(|| select_all.is_sensitive());
         assert_eq!(list_in_db().len(), 2);
         assert_eq!(fs::read_to_string(file).unwrap(), "example");

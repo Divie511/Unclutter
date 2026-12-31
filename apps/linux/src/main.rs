@@ -3,6 +3,7 @@ use gtk::glib;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU16;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -20,6 +21,17 @@ fn main() -> glib::ExitCode {
     let app = adw::Application::builder()
         .application_id("io.github.unclutter.Review")
         .build();
+    app.connect_startup(|_| {
+        if let Some(display) = gtk::gdk::Display::default() {
+            let css = gtk::CssProvider::new();
+            css.load_from_data(include_str!("style.css"));
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &css,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+    });
     app.connect_activate(|app| {
         if let Some(window) = app.active_window() {
             window.present();
@@ -34,7 +46,8 @@ struct ReviewView {
     database: PathBuf,
     folders: RefCell<Vec<Folder>>,
     folder_list: gtk::ListBox,
-    sidebar: gtk::Box,
+    folder_menu: RefCell<Option<gtk::PopoverMenu>>,
+    sidebar: adw::ToolbarView,
     syncing_folder_checks: Cell<bool>,
     select_folders: gtk::CheckButton,
     task: RefCell<Option<gio::Cancellable>>,
@@ -102,7 +115,7 @@ fn build_window(
     let select_folders = gtk::CheckButton::builder()
         .label("Select All")
         .halign(gtk::Align::Start)
-        .margin_start(6)
+        .margin_start(19)
         .margin_top(8)
         .margin_bottom(4)
         .build();
@@ -112,10 +125,15 @@ fn build_window(
         .hscrollbar_policy(gtk::PolicyType::Never)
         .child(&folder_list)
         .build();
-    let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    sidebar.set_width_request(190);
-    sidebar.append(&select_folders);
-    sidebar.append(&folder_scroll);
+    let sidebar_body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    sidebar_body.append(&select_folders);
+    sidebar_body.append(&folder_scroll);
+    let sidebar = adw::ToolbarView::builder()
+        .content(&sidebar_body)
+        .top_bar_style(adw::ToolbarStyle::Flat)
+        .css_classes(["unclutter-sidebar"])
+        .width_request(190)
+        .build();
 
     let selection = gtk::MultiSelection::new(Some(rows.clone()));
     let select_all = rows::select_all_checkbox(&selection);
@@ -123,6 +141,7 @@ fn build_window(
         database,
         folders: RefCell::new(Vec::new()),
         folder_list,
+        folder_menu: RefCell::new(None),
         sidebar,
         syncing_folder_checks: Cell::new(false),
         select_folders,
@@ -130,7 +149,10 @@ fn build_window(
         confirming_trash: Cell::new(false),
         selection,
         rows,
-        choose: gtk::Button::with_label("Add Folder…"),
+        choose: gtk::Button::builder()
+            .icon_name("folder-new-symbolic")
+            .tooltip_text("Add Folder…")
+            .build(),
         refresh: gtk::Button::with_label("Refresh"),
         kept: gtk::ToggleButton::with_label("Kept Files"),
         keep_now: gtk::Button::with_label("Keep for Now"),
@@ -148,10 +170,21 @@ fn build_window(
     view.status.set_wrap(true);
     view.status.set_xalign(0.0);
 
-    let navigation = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    navigation.append(&view.choose);
-    navigation.append(&view.refresh);
-    navigation.append(&view.kept);
+    view.choose
+        .update_property(&[gtk::accessible::Property::Label("Add Folder")]);
+    let sidebar_header = adw::HeaderBar::builder()
+        .title_widget(&adw::WindowTitle::new("Unclutter", ""))
+        .show_end_title_buttons(false)
+        .build();
+    sidebar_header.pack_end(&view.choose);
+    view.sidebar.add_top_bar(&sidebar_header);
+
+    let content_header = adw::HeaderBar::builder()
+        .title_widget(&adw::WindowTitle::new("Review", ""))
+        .show_start_title_buttons(false)
+        .build();
+    content_header.pack_start(&view.refresh);
+    content_header.pack_end(&view.kept);
 
     let timing = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     timing.append(&input_label("Older than (days)", &view.age));
@@ -175,28 +208,34 @@ fn build_window(
     content.set_margin_end(12);
     content.set_margin_bottom(12);
     content.set_margin_start(12);
-    content.append(&navigation);
+    view.kept
+        .bind_property("active", &timing, "visible")
+        .invert_boolean()
+        .sync_create()
+        .build();
     content.append(&timing);
     content.append(&view.status);
     content.append(&view.select_all);
     content.append(&scroll);
     content.append(&actions);
 
-    let layout = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    layout.append(&adw::HeaderBar::new());
-    let main = gtk::Paned::builder()
+    let content_pane = adw::ToolbarView::builder()
+        .content(&content)
+        .top_bar_style(adw::ToolbarStyle::Flat)
+        .css_classes(["unclutter-content"])
+        .build();
+    content_pane.add_top_bar(&content_header);
+
+    let split = gtk::Paned::builder()
         .orientation(gtk::Orientation::Horizontal)
         .start_child(&view.sidebar)
-        .end_child(&content)
+        .end_child(&content_pane)
         .resize_start_child(false)
         .shrink_start_child(false)
         .shrink_end_child(false)
-        .wide_handle(true)
-        .vexpand(true)
         .position(270)
         .build();
-    layout.append(&main);
-    window.set_content(Some(&layout));
+    window.set_content(Some(&split));
 
     let weak_view = Rc::downgrade(&view);
     let weak_window = window.downgrade();
@@ -268,6 +307,7 @@ fn build_window(
         refresh(&view);
     }
     window.connect_close_request(move |_| {
+        folders::close_menu(&view);
         if let Some(task) = view.task.borrow().as_ref() {
             task.cancel();
         }
@@ -409,7 +449,7 @@ fn refresh(view: &Rc<ReviewView>) {
                         None => (file.filename.clone(), None),
                     };
                     QueueRow {
-                        label: file.filename.clone(),
+                        details: None,
                         tooltip,
                         trash_target,
                         file,
@@ -423,24 +463,46 @@ fn refresh(view: &Rc<ReviewView>) {
 
 fn kept_rows(state: &State, now: Duration) -> StateResult<Update> {
     let mut rows = Vec::new();
-    for (file, expiry) in state.kept_files(now)? {
-        let status = match expiry {
+    for kept in state.kept_files(now)? {
+        let folder = match &kept.file.folder {
+            Some(path) => {
+                let path = Path::new(std::ffi::OsStr::from_bytes(path));
+                match path.strip_prefix(glib::home_dir()) {
+                    Ok(relative) => format!("~/{}", relative.display()),
+                    Err(_) => path.display().to_string(),
+                }
+            }
+            None => "Folder unavailable".into(),
+        };
+        let status = match kept.expiry {
             Some(expiry) => {
                 let date = glib::DateTime::from_unix_local(expiry.as_secs() as i64)
                     .and_then(|date| date.format("%x %H:%M"));
-                match date {
-                    Ok(date) => format!("Until {date}"),
-                    Err(_) => "Kept temporarily".into(),
+                let mut parts = Vec::new();
+                if let Some(days) = kept.keep_days {
+                    parts.push(if days.get() == 1 {
+                        "1 day".into()
+                    } else {
+                        format!("{days} days")
+                    });
+                }
+                if let Ok(date) = date {
+                    parts.push(format!("Until {date}"));
+                }
+                if parts.is_empty() {
+                    "Kept temporarily".into()
+                } else {
+                    parts.join("  ·  ")
                 }
             }
             None => "Kept permanently".into(),
         };
-        let label = format!("{}  ·  {status}", file.filename);
+        let details = format!("{folder}  ·  {status}");
         rows.push(QueueRow {
-            tooltip: label.clone(),
+            tooltip: format!("{}\n{details}", kept.file.filename),
+            details: Some(details),
             trash_target: None,
-            label,
-            file,
+            file: kept.file,
         });
     }
     let status = format!("Kept files: {}", rows.len());
@@ -544,11 +606,10 @@ fn update_controls(view: &ReviewView) {
     let selected = view.selection.selection().size() > 0;
     view.select_all
         .set_sensitive(idle && view.rows.n_items() > 0);
-    view.sidebar.set_visible(!kept);
     view.sidebar.set_sensitive(idle);
     view.select_folders
         .set_sensitive(!view.folders.borrow().is_empty());
-    view.choose.set_sensitive(idle && !kept);
+    view.choose.set_sensitive(idle);
     view.refresh.set_sensitive(idle);
     view.kept.set_sensitive(idle);
     view.age.set_sensitive(idle && !kept);
