@@ -18,7 +18,7 @@ pub fn confirm(window: &adw::ApplicationWindow, view: &Rc<ReviewView>) {
         return;
     }
 
-    let selected: Vec<_> = selected_rows(view)
+    let selected: Vec<_> = selected_rows(&view.selection)
         .map(|row| {
             let row = row.borrow::<QueueRow>();
             Selection {

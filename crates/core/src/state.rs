@@ -299,8 +299,7 @@ impl State {
         let mut query = self.db.prepare(
             "SELECT file_key, filename, expiry, folder, keep_days
              FROM decisions WHERE expiry IS NULL OR expiry > ?1
-             ORDER BY folder IS NULL, folder, expiry IS NULL, keep_days IS NULL, keep_days,
-                      expiry, filename COLLATE NOCASE, file_key",
+             ORDER BY expiry IS NULL, expiry, filename COLLATE NOCASE, folder, file_key",
         )?;
         let files = query
             .query_map([timestamp(now)?], |row| {
@@ -463,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn kept_files_sort_by_folder_then_original_duration_with_permanent_last() {
+    fn kept_files_sort_by_expiry_across_folders_with_permanent_last() {
         let mut state = State::open(Path::new(":memory:")).unwrap();
         for (key, name, folder, keep, recorded_day) in [
             (1, "permanent", "/a", Keep::Permanent, 5),
@@ -482,9 +481,9 @@ mod tests {
             .iter()
             .map(|item| item.file.filename.as_str())
             .collect();
-        assert_eq!(order, ["short", "long", "permanent", "second folder"]);
-        assert!(kept[0].expiry > kept[1].expiry);
-        assert_eq!(kept[0].keep_days, Some(threshold(2)));
+        assert_eq!(order, ["long", "second folder", "short", "permanent"]);
+        assert!(kept[0].expiry < kept[2].expiry);
+        assert_eq!(kept[0].keep_days, Some(threshold(7)));
     }
 
     #[test]

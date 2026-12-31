@@ -81,6 +81,7 @@ pub fn filename_list(selection: &gtk::MultiSelection) -> gtk::ListView {
         row.set_margin_bottom(4);
         row.append(&check);
         row.append(&text);
+
         item.set_child(Some(&row));
 
         item.bind_property("selected", &check, "active")

@@ -1,9 +1,8 @@
 use adw::prelude::*;
 use gtk::glib;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU16;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -11,7 +10,9 @@ use std::time::{Duration, SystemTime};
 use unclutter_core::{Folder, Keep, MAX_DAYS, ReviewFile, Settings, State, StateResult};
 use unclutter_platform_linux::scan_folder;
 
+mod file_types;
 mod folders;
+mod kept;
 mod rows;
 mod trash;
 
@@ -45,6 +46,7 @@ fn main() -> glib::ExitCode {
 struct ReviewView {
     database: PathBuf,
     folders: RefCell<Vec<Folder>>,
+    kept_folders: RefCell<folders::KeptSelection>,
     folder_list: gtk::ListBox,
     folder_menu: RefCell<Option<gtk::PopoverMenu>>,
     sidebar: adw::ToolbarView,
@@ -53,9 +55,13 @@ struct ReviewView {
     task: RefCell<Option<gio::Cancellable>>,
     confirming_trash: Cell<bool>,
     rows: gio::ListStore,
+    visible_rows: gtk::FilterListModel,
+    review_file_type: gtk::DropDown,
+    review_count: gtk::Label,
     choose: gtk::Button,
     refresh: gtk::Button,
     kept: gtk::ToggleButton,
+    kept_filters: kept::FilterControls,
     keep_now: gtk::Button,
     keep_always: gtk::Button,
     trash: gtk::Button,
@@ -63,12 +69,18 @@ struct ReviewView {
     age: gtk::SpinButton,
     keep_days: gtk::SpinButton,
     status: gtk::Label,
+    queue_stack: gtk::Stack,
+    empty_queue: adw::StatusPage,
     select_all: gtk::CheckButton,
     selection: gtk::MultiSelection,
 }
 
 enum Update {
     Rows(Vec<QueueRow>, String),
+    KeptRows {
+        rows: Vec<QueueRow>,
+        paths: BTreeSet<Option<Vec<u8>>>,
+    },
     Folders(Vec<Folder>),
     Removed(Vec<ReviewFile>, String),
 }
@@ -97,11 +109,7 @@ fn build_window(
         state.seed_default_folders(&defaults)?;
         Ok((state.settings()?, state.folders()?))
     }) {
-        Ok((settings, saved_folders)) => (
-            settings,
-            saved_folders,
-            "Check a folder to review older files.".into(),
-        ),
+        Ok((settings, saved_folders)) => (settings, saved_folders, String::new()),
         Err(error) => (
             Settings::default(),
             defaults,
@@ -135,11 +143,13 @@ fn build_window(
         .width_request(190)
         .build();
 
-    let selection = gtk::MultiSelection::new(Some(rows.clone()));
+    let visible_rows = gtk::FilterListModel::new(Some(rows.clone()), None::<gtk::Filter>);
+    let selection = gtk::MultiSelection::new(Some(visible_rows.clone()));
     let select_all = rows::select_all_checkbox(&selection);
     let view = Rc::new(ReviewView {
         database,
         folders: RefCell::new(Vec::new()),
+        kept_folders: RefCell::new(folders::KeptSelection::default()),
         folder_list,
         folder_menu: RefCell::new(None),
         sidebar,
@@ -149,19 +159,25 @@ fn build_window(
         confirming_trash: Cell::new(false),
         selection,
         rows,
+        visible_rows,
+        review_file_type: file_types::dropdown(),
+        review_count: gtk::Label::new(None),
         choose: gtk::Button::builder()
             .icon_name("folder-new-symbolic")
             .tooltip_text("Add Folder…")
             .build(),
         refresh: gtk::Button::with_label("Refresh"),
         kept: gtk::ToggleButton::with_label("Kept Files"),
+        kept_filters: kept::FilterControls::new(),
         keep_now: gtk::Button::with_label("Keep for Now"),
         keep_always: gtk::Button::with_label("Keep Permanently"),
-        trash: gtk::Button::with_label("Move to Trash"),
+        trash: trash_button(),
         forget: gtk::Button::with_label("Remove from Kept"),
         age: day_input(settings.review_days),
         keep_days: day_input(settings.keep_days),
         status: gtk::Label::new(Some(&status)),
+        queue_stack: gtk::Stack::builder().vexpand(true).build(),
+        empty_queue: adw::StatusPage::new(),
         select_all,
     });
     folders::render(&view, saved_folders);
@@ -169,6 +185,9 @@ fn build_window(
 
     view.status.set_wrap(true);
     view.status.set_xalign(0.0);
+    view.status.set_visible(!view.status.label().is_empty());
+    view.status
+        .connect_label_notify(|label| label.set_visible(!label.label().is_empty()));
 
     view.choose
         .update_property(&[gtk::accessible::Property::Label("Add Folder")]);
@@ -179,8 +198,14 @@ fn build_window(
     sidebar_header.pack_end(&view.choose);
     view.sidebar.add_top_bar(&sidebar_header);
 
+    let title = adw::WindowTitle::new("Review", "");
+    view.kept
+        .bind_property("active", &title, "title")
+        .transform_to(|_, kept: bool| Some(if kept { "Kept Files" } else { "Review" }))
+        .sync_create()
+        .build();
     let content_header = adw::HeaderBar::builder()
-        .title_widget(&adw::WindowTitle::new("Review", ""))
+        .title_widget(&title)
         .show_start_title_buttons(false)
         .build();
     content_header.pack_start(&view.refresh);
@@ -191,6 +216,17 @@ fn build_window(
     timing.append(&view.age);
     timing.append(&input_label("Keep for (days)", &view.keep_days));
     timing.append(&view.keep_days);
+
+    let review_filters = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let file_type_label = gtk::Label::builder()
+        .label("_File type")
+        .use_underline(true)
+        .mnemonic_widget(&view.review_file_type)
+        .build();
+    view.review_count.add_css_class("dim-label");
+    review_filters.append(&file_type_label);
+    review_filters.append(&view.review_file_type);
+    review_filters.append(&view.review_count);
 
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     actions.append(&view.keep_now);
@@ -213,10 +249,23 @@ fn build_window(
         .invert_boolean()
         .sync_create()
         .build();
+    view.kept
+        .bind_property("active", &review_filters, "visible")
+        .invert_boolean()
+        .sync_create()
+        .build();
+    view.kept
+        .bind_property("active", &view.kept_filters.bar, "visible")
+        .sync_create()
+        .build();
     content.append(&timing);
+    content.append(&review_filters);
+    content.append(&view.kept_filters.bar);
     content.append(&view.status);
     content.append(&view.select_all);
-    content.append(&scroll);
+    view.queue_stack.add_named(&scroll, Some("files"));
+    view.queue_stack.add_named(&view.empty_queue, Some("empty"));
+    content.append(&view.queue_stack);
     content.append(&actions);
 
     let content_pane = adw::ToolbarView::builder()
@@ -253,15 +302,43 @@ fn build_window(
     });
 
     let weak_view = Rc::downgrade(&view);
-    view.kept.connect_toggled(move |_| {
+    view.kept.connect_toggled(move |kept| {
         if let Some(view) = weak_view.upgrade() {
+            if kept.is_active() {
+                view.kept_folders.borrow_mut().excluded.clear();
+            }
+            folders::show(&view);
             replace_rows(&view, Vec::new());
+            apply_review_filter(&view);
+            refresh(&view);
+        }
+    });
+
+    let weak_view = Rc::downgrade(&view);
+    view.review_file_type.connect_selected_notify(move |_| {
+        if let Some(view) = weak_view.upgrade() {
+            apply_review_filter(&view);
+        }
+    });
+
+    let weak_view = Rc::downgrade(&view);
+    view.kept_filters.connect_changed(move || {
+        if let Some(view) = weak_view.upgrade()
+            && view.kept.is_active()
+        {
             refresh(&view);
         }
     });
 
     let weak_view = Rc::downgrade(&view);
     view.selection.connect_selection_changed(move |_, _, _| {
+        if let Some(view) = weak_view.upgrade() {
+            update_controls(&view);
+        }
+    });
+
+    let weak_view = Rc::downgrade(&view);
+    view.selection.connect_items_changed(move |_, _, _, _| {
         if let Some(view) = weak_view.upgrade() {
             update_controls(&view);
         }
@@ -294,9 +371,11 @@ fn build_window(
         if let Some(view) = weak_view.upgrade() {
             let files = selected_files(&view);
             if !files.is_empty() {
+                let filters = view.kept_filters.selected();
+                let excluded = view.kept_folders.borrow().excluded.clone();
                 run_job(&view, "Removing keep decisions…", move |state, _| {
                     state.forget_keeps(&files)?;
-                    kept_rows(state, now()?)
+                    kept::rows(state, now()?, filters, &excluded)
                 });
             }
         }
@@ -315,6 +394,17 @@ fn build_window(
     });
     window.present();
     window
+}
+
+fn trash_button() -> gtk::Button {
+    let icon = gtk::Image::from_icon_name("user-trash-symbolic");
+    icon.add_css_class("error");
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    content.append(&icon);
+    content.append(&gtk::Label::new(Some("Move to Trash")));
+    let button = gtk::Button::builder().child(&content).build();
+    button.update_property(&[gtk::accessible::Property::Label("Move to Trash")]);
+    button
 }
 
 fn day_input(value: NonZeroU16) -> gtk::SpinButton {
@@ -359,8 +449,11 @@ fn current_settings(view: &ReviewView) -> Settings {
 
 fn refresh(view: &Rc<ReviewView>) {
     if view.kept.is_active() {
-        run_job(view, "Loading kept files…", |state, _| {
-            kept_rows(state, now()?)
+        let filters = view.kept_filters.selected();
+        let excluded = view.kept_folders.borrow().excluded.clone();
+        replace_rows(view, Vec::new());
+        run_job(view, "Loading kept files…", move |state, _| {
+            kept::rows(state, now()?, filters, &excluded)
         });
         return;
     }
@@ -379,10 +472,7 @@ fn refresh(view: &Rc<ReviewView>) {
         move |state, cancellable| {
             state.save_settings(&settings)?;
             if checked.is_empty() {
-                return Ok(Update::Rows(
-                    Vec::new(),
-                    "Check a folder to review older files.".into(),
-                ));
+                return Ok(Update::Rows(Vec::new(), String::new()));
             }
 
             let scan_time = now()?;
@@ -425,19 +515,28 @@ fn refresh(view: &Rc<ReviewView>) {
             }
 
             let queue = state.review(files, scan_time, settings.review_days)?;
-            let mut status = format!(
-                "Files older than {} days: {}",
-                settings.review_days,
-                queue.files.len()
-            );
+            let mut status = if queue.files.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "Files older than {} days: {}",
+                    settings.review_days,
+                    queue.files.len()
+                )
+            };
             if queue.unknown_identity > 0 {
-                status.push_str(&format!(
-                    "\nFiles skipped because their identity couldn’t be verified: {}",
-                    queue.unknown_identity
-                ));
+                issues.insert(
+                    0,
+                    format!(
+                        "Files skipped because their identity couldn’t be verified: {}",
+                        queue.unknown_identity
+                    ),
+                );
             }
             for issue in issues {
-                status.push('\n');
+                if !status.is_empty() {
+                    status.push('\n');
+                }
                 status.push_str(&issue);
             }
             let rows = queue
@@ -461,66 +560,41 @@ fn refresh(view: &Rc<ReviewView>) {
     );
 }
 
-fn kept_rows(state: &State, now: Duration) -> StateResult<Update> {
-    let mut rows = Vec::new();
-    for kept in state.kept_files(now)? {
-        let folder = match &kept.file.folder {
-            Some(path) => {
-                let path = Path::new(std::ffi::OsStr::from_bytes(path));
-                match path.strip_prefix(glib::home_dir()) {
-                    Ok(relative) => format!("~/{}", relative.display()),
-                    Err(_) => path.display().to_string(),
-                }
-            }
-            None => "Folder unavailable".into(),
-        };
-        let status = match kept.expiry {
-            Some(expiry) => {
-                let date = glib::DateTime::from_unix_local(expiry.as_secs() as i64)
-                    .and_then(|date| date.format("%x %H:%M"));
-                let mut parts = Vec::new();
-                if let Some(days) = kept.keep_days {
-                    parts.push(if days.get() == 1 {
-                        "1 day".into()
-                    } else {
-                        format!("{days} days")
-                    });
-                }
-                if let Ok(date) = date {
-                    parts.push(format!("Until {date}"));
-                }
-                if parts.is_empty() {
-                    "Kept temporarily".into()
-                } else {
-                    parts.join("  ·  ")
-                }
-            }
-            None => "Kept permanently".into(),
-        };
-        let details = format!("{folder}  ·  {status}");
-        rows.push(QueueRow {
-            tooltip: format!("{}\n{details}", kept.file.filename),
-            details: Some(details),
-            trash_target: None,
-            file: kept.file,
-        });
-    }
-    let status = format!("Kept files: {}", rows.len());
-    Ok(Update::Rows(rows, status))
+fn apply_review_filter(view: &ReviewView) {
+    let file_type = if view.kept.is_active() {
+        file_types::FileType::All
+    } else {
+        file_types::selected(&view.review_file_type)
+    };
+    view.selection.unselect_all();
+    view.visible_rows
+        .set_filter(review_file_filter(file_type).as_ref());
+    update_controls(view);
 }
 
-fn selected_rows(view: &ReviewView) -> impl Iterator<Item = glib::BoxedAnyObject> + '_ {
-    let selected = view.selection.selection();
+fn review_file_filter(file_type: file_types::FileType) -> Option<gtk::CustomFilter> {
+    (file_type != file_types::FileType::All).then(|| {
+        gtk::CustomFilter::new(move |object| {
+            let row = object.downcast_ref::<glib::BoxedAnyObject>().unwrap();
+            file_type.matches(&row.borrow::<QueueRow>().file.filename)
+        })
+    })
+}
+
+fn selected_rows(
+    selection: &gtk::MultiSelection,
+) -> impl Iterator<Item = glib::BoxedAnyObject> + '_ {
+    let selected = selection.selection();
     (0..selected.size()).filter_map(move |index| {
         let position = selected.nth(index as u32);
-        view.rows
+        selection
             .item(position)
             .and_downcast::<glib::BoxedAnyObject>()
     })
 }
 
 fn selected_files(view: &ReviewView) -> Vec<ReviewFile> {
-    selected_rows(view)
+    selected_rows(&view.selection)
         .map(|row| row.borrow::<QueueRow>().file.clone())
         .collect()
 }
@@ -567,6 +641,17 @@ fn run_job(
                 replace_rows(&view, rows);
                 view.status.set_label(&status);
             }
+            Ok(Ok(Update::KeptRows { rows, paths })) => {
+                let status = if rows.is_empty() {
+                    String::new()
+                } else {
+                    format!("Kept files: {}", rows.len())
+                };
+                view.kept_folders.borrow_mut().paths = paths;
+                folders::show(&view);
+                replace_rows(&view, rows);
+                view.status.set_label(&status);
+            }
             Ok(Ok(Update::Folders(folders))) => {
                 folders::render(&view, folders);
                 refresh(&view);
@@ -604,14 +689,39 @@ fn update_controls(view: &ReviewView) {
     let idle = view.task.borrow().is_none() && !view.confirming_trash.get();
     let kept = view.kept.is_active();
     let selected = view.selection.selection().size() > 0;
-    view.select_all
-        .set_sensitive(idle && view.rows.n_items() > 0);
+    let visible = view.selection.n_items();
+    let total = view.rows.n_items();
+    if idle && visible == 0 {
+        let message = if kept {
+            "No kept files to display"
+        } else if view.folders.borrow().iter().any(|folder| folder.enabled) {
+            "No files currently for review"
+        } else {
+            "Select folders for review"
+        };
+        view.empty_queue.set_title(message);
+        view.queue_stack.set_visible_child_name("empty");
+    } else {
+        view.queue_stack.set_visible_child_name("files");
+    }
+    view.select_all.set_sensitive(idle && visible > 0);
+    view.review_file_type.set_sensitive(idle && !kept);
+    view.review_count.set_visible(
+        !kept
+            && idle
+            && total > 0
+            && file_types::selected(&view.review_file_type) != file_types::FileType::All,
+    );
+    view.review_count
+        .set_label(&format!("Showing {visible} of {total}"));
     view.sidebar.set_sensitive(idle);
-    view.select_folders
-        .set_sensitive(!view.folders.borrow().is_empty());
+    view.select_folders.set_sensitive(
+        !view.folders.borrow().is_empty() || (kept && !view.kept_folders.borrow().paths.is_empty()),
+    );
     view.choose.set_sensitive(idle);
     view.refresh.set_sensitive(idle);
     view.kept.set_sensitive(idle);
+    view.kept_filters.bar.set_sensitive(idle && kept);
     view.age.set_sensitive(idle && !kept);
     view.keep_days.set_sensitive(idle && !kept);
     view.keep_now.set_visible(!kept);
@@ -622,4 +732,42 @@ fn update_controls(view: &ReviewView) {
     view.keep_always.set_sensitive(idle && !kept && selected);
     view.trash.set_sensitive(idle && !kept && selected);
     view.forget.set_sensitive(idle && kept && selected);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gtk::test]
+    #[ignore = "requires a GTK display"]
+    fn review_filter_limits_select_all_to_visible_files() {
+        let rows = gio::ListStore::new::<glib::BoxedAnyObject>();
+        for (key, filename) in [(1, "receipt.pdf"), (2, "photo.png"), (3, "song.mp3")] {
+            rows.append(&glib::BoxedAnyObject::new(QueueRow {
+                file: ReviewFile {
+                    key: vec![key],
+                    filename: filename.into(),
+                    folder: None,
+                },
+                details: None,
+                tooltip: filename.into(),
+                trash_target: None,
+            }));
+        }
+        let visible = gtk::FilterListModel::new(
+            Some(rows.clone()),
+            review_file_filter(file_types::FileType::Image),
+        );
+        let selection = gtk::MultiSelection::new(Some(visible.clone()));
+        selection.select_all();
+
+        let names: Vec<_> = selected_rows(&selection)
+            .map(|row| row.borrow::<QueueRow>().file.filename.clone())
+            .collect();
+        assert_eq!(names, ["photo.png"]);
+        assert_eq!(rows.n_items(), 3);
+
+        visible.set_filter(gtk::Filter::NONE);
+        assert_eq!(selection.n_items(), 3);
+    }
 }
