@@ -1,0 +1,22 @@
+# Rust build output
+/target/
+
+# Private project notes and local tooling
+/docs/
+/Docs/
+/.agents/
+/.codex/
+/.aws/
+/.direnv/
+.env
+.env.*
+!.env.example
+
+# Editor, OS, and diagnostic files
+/.idea/
+/.vscode/
+*.swp
+*~
+*.log
+.DS_Store
+Thumbs.db

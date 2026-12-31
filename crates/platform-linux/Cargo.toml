@@ -1,0 +1,8 @@
+[package]
+name = "unclutter-platform-linux"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gio.workspace = true
+unclutter-core.workspace = true

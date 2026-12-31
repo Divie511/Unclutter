@@ -1,0 +1,7 @@
+[package]
+name = "unclutter-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rusqlite = "0.37"
