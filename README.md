@@ -2,6 +2,8 @@
 
 Unclutter assists with maintenance of folders that tend to accumulate junk by marking older files for deletion review.
 
+**Current version** `0.1.0-alpha.2` (Linux testing preview). Run `unclutter --version` to check your installed build.
+
 ## Install on Linux
 
 Before installing, make sure you have Git, Rust and Cargo (1.92 or later), a C compiler, pkg-config, and the development packages for GTK 4 (4.10 or later), Libadwaita (1.4 or later), GLib/GIO (2.70 or later), and SQLite (3.35 or later). Paste these commands into a terminal.
@@ -20,7 +22,9 @@ Downloads, Screenshots, `/tmp`, and `/var/tmp` start unchecked. On Linux, Screen
 
 Use **File type** in **Review** to narrow the queue. Select files with the row checkboxes, **Select All**, or the usual desktop selection shortcuts. **Keep for Now** hides the selection for the configured number of days. **Keep Permanently** hides it until you select it in **Kept Files** and choose **Remove from Kept**. Select **Move to Trash** to review the selected file count and confirm moving those files to Linux system Trash. Files that cannot be moved are reported in the queue. **Kept Files** can be filtered by file type, permanent or temporary keeps, and the sidebar folders. All folders start selected each time you open **Kept Files**. It shows time remaining and expiry for temporary keeps, sorted by earliest expiry, with permanent keeps last. Both timing settings default to 30 days. Select **Refresh** to apply and save changes to timing.
 
-The app scans direct children and uses creation time as an estimate of arrival. When creation time is unavailable, it measures age from the first time Unclutter sees a file it can identify. It stores folder choices, check states, and keep decisions in `$XDG_STATE_HOME/unclutter/state.sqlite3`, which defaults to `~/.local/state/unclutter/state.sqlite3`.
+When multiple folders are checked, Review shows the source folder below each filename. The **Subfolders** section lists the direct, visible subfolders of checked locations. Use **Add to Review** to save and check a subfolder in the sidebar. Each checked location is scanned one level deep.
+
+The app uses creation time as an estimate of arrival. When creation time is unavailable, it measures age from the first time Unclutter sees a file it can identify. It stores folder choices, check states, and keep decisions in `$XDG_STATE_HOME/unclutter/state.sqlite3`, which defaults to `~/.local/state/unclutter/state.sqlite3`.
 
 Run the workspace tests with `cargo test --workspace --locked`.
 

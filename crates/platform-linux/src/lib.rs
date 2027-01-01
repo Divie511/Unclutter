@@ -15,6 +15,7 @@ const FILE_ATTRIBUTES: &str = concat!(
 
 pub struct FolderScan {
     pub files: Vec<FileObservation>,
+    pub subfolders: Vec<PathBuf>,
     pub trash_targets: HashMap<Vec<u8>, TrashTarget>,
     pub interrupted: Option<gio::glib::Error>,
 }
@@ -119,6 +120,7 @@ pub fn scan_folder(
 
     let mut scan = FolderScan {
         files: Vec::new(),
+        subfolders: Vec::new(),
         trash_targets: HashMap::new(),
         interrupted: None,
     };
@@ -133,6 +135,13 @@ pub fn scan_folder(
         };
 
         let name = info.name();
+        if name.file_name() == Some(name.as_os_str())
+            && info.file_type() == gio::FileType::Directory
+            && !info.is_symlink()
+            && !info.is_hidden()
+        {
+            scan.subfolders.push(folder.join(&name));
+        }
         if !reviewable_file(&info, &name) {
             continue;
         }
@@ -252,11 +261,15 @@ mod tests {
         let child = folder.0.join("child");
         fs::create_dir(&child).unwrap();
         fs::write(child.join("nested"), []).unwrap();
+        fs::create_dir(child.join("grandchild")).unwrap();
+        fs::create_dir(folder.0.join(".hidden-child")).unwrap();
+        symlink(&child, folder.0.join("child-link")).unwrap();
 
         let scan = scan_folder(&folder.0, &gio::Cancellable::new()).unwrap();
         assert!(scan.interrupted.is_none());
         assert_eq!(scan.files.len(), 1);
         assert_eq!(scan.files[0].file.as_ref().unwrap().filename, "résumé.pdf");
+        assert_eq!(scan.subfolders, [child]);
     }
 
     #[test]

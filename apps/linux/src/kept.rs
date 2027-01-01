@@ -1,6 +1,7 @@
 use crate::{
     Update,
     file_types::{self, FileType},
+    folders::display_path,
     rows::QueueRow,
 };
 use adw::prelude::*;
@@ -132,13 +133,7 @@ pub fn rows(
         .filter(|kept| !excluded_folders.contains(&kept.file.folder) && filters.matches(kept))
         .map(|kept| {
             let folder = match &kept.file.folder {
-                Some(path) => {
-                    let path = Path::new(std::ffi::OsStr::from_bytes(path));
-                    match path.strip_prefix(glib::home_dir()) {
-                        Ok(relative) => format!("~/{}", relative.display()),
-                        Err(_) => path.display().to_string(),
-                    }
-                }
+                Some(path) => display_path(Path::new(std::ffi::OsStr::from_bytes(path))),
                 None => "Folder unavailable".into(),
             };
             let timing = keep_status(kept.expiry, now);

@@ -22,6 +22,21 @@ fn main() -> glib::ExitCode {
     let app = adw::Application::builder()
         .application_id("io.github.unclutter.Review")
         .build();
+    app.add_main_option(
+        "version",
+        glib::Char(0),
+        glib::OptionFlags::NONE,
+        glib::OptionArg::None,
+        "Print the application version",
+        None,
+    );
+    app.connect_handle_local_options(|_, options| {
+        if options.contains("version") {
+            println!("Unclutter {}", env!("CARGO_PKG_VERSION"));
+            return std::ops::ControlFlow::Break(glib::ExitCode::SUCCESS);
+        }
+        std::ops::ControlFlow::Continue(())
+    });
     app.connect_startup(|_| {
         if let Some(display) = gtk::gdk::Display::default() {
             let css = gtk::CssProvider::new();
@@ -71,12 +86,18 @@ struct ReviewView {
     status: gtk::Label,
     queue_stack: gtk::Stack,
     empty_queue: adw::StatusPage,
+    subfolders: gtk::Expander,
+    subfolder_list: gtk::ListBox,
     select_all: gtk::CheckButton,
     selection: gtk::MultiSelection,
 }
 
 enum Update {
-    Rows(Vec<QueueRow>, String),
+    ReviewRows {
+        rows: Vec<QueueRow>,
+        subfolders: BTreeSet<PathBuf>,
+        status: String,
+    },
     KeptRows {
         rows: Vec<QueueRow>,
         paths: BTreeSet<Option<Vec<u8>>>,
@@ -178,6 +199,14 @@ fn build_window(
         status: gtk::Label::new(Some(&status)),
         queue_stack: gtk::Stack::builder().vexpand(true).build(),
         empty_queue: adw::StatusPage::new(),
+        subfolders: gtk::Expander::builder()
+            .label("Subfolders")
+            .expanded(true)
+            .visible(false)
+            .build(),
+        subfolder_list: gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .build(),
         select_all,
     });
     folders::render(&view, saved_folders);
@@ -262,6 +291,15 @@ fn build_window(
     content.append(&review_filters);
     content.append(&view.kept_filters.bar);
     content.append(&view.status);
+    view.subfolders.set_child(Some(
+        &gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .max_content_height(120)
+            .child(&view.subfolder_list)
+            .build(),
+    ));
+    content.append(&view.subfolders);
     content.append(&view.select_all);
     view.queue_stack.add_named(&scroll, Some("files"));
     view.queue_stack.add_named(&view.empty_queue, Some("empty"));
@@ -448,6 +486,7 @@ fn current_settings(view: &ReviewView) -> Settings {
 }
 
 fn refresh(view: &Rc<ReviewView>) {
+    view.subfolders.set_visible(false);
     if view.kept.is_active() {
         let filters = view.kept_filters.selected();
         let excluded = view.kept_folders.borrow().excluded.clone();
@@ -472,18 +511,23 @@ fn refresh(view: &Rc<ReviewView>) {
         move |state, cancellable| {
             state.save_settings(&settings)?;
             if checked.is_empty() {
-                return Ok(Update::Rows(Vec::new(), String::new()));
+                return Ok(Update::ReviewRows {
+                    rows: Vec::new(),
+                    subfolders: BTreeSet::new(),
+                    status: String::new(),
+                });
             }
 
             let scan_time = now()?;
             let mut files = Vec::new();
+            let mut subfolders = BTreeSet::new();
             let mut locations = HashMap::new();
             let mut issues = Vec::new();
-            for folder in checked {
+            for folder in &checked {
                 if cancellable.is_cancelled() {
                     return Err("The scan was cancelled.".into());
                 }
-                match scan_folder(&folder, cancellable) {
+                match scan_folder(folder, cancellable) {
                     Ok(mut scan) => {
                         for file in scan
                             .files
@@ -491,13 +535,11 @@ fn refresh(view: &Rc<ReviewView>) {
                             .filter_map(|observation| observation.file.as_ref())
                         {
                             locations.entry(file.key.clone()).or_insert_with(|| {
-                                (
-                                    folder.display().to_string(),
-                                    scan.trash_targets.remove(&file.key),
-                                )
+                                (folder.clone(), scan.trash_targets.remove(&file.key))
                             });
                         }
                         files.extend(scan.files);
+                        subfolders.extend(scan.subfolders);
                         if let Some(error) = scan.interrupted {
                             issues.push(format!(
                                 "Some files couldn’t be checked in {}. {error}",
@@ -543,19 +585,27 @@ fn refresh(view: &Rc<ReviewView>) {
                 .files
                 .into_iter()
                 .map(|file| {
-                    let (tooltip, trash_target) = match locations.remove(&file.key) {
-                        Some((folder, target)) => (format!("{}\n{folder}", file.filename), target),
-                        None => (file.filename.clone(), None),
-                    };
+                    let (folder, trash_target) = locations.remove(&file.key).unzip();
+                    let tooltip = folder.as_ref().map_or_else(
+                        || file.filename.clone(),
+                        |folder| format!("{}\n{}", file.filename, folder.display()),
+                    );
                     QueueRow {
-                        details: None,
+                        details: folder
+                            .as_deref()
+                            .filter(|_| checked.len() > 1)
+                            .map(folders::display_path),
                         tooltip,
-                        trash_target,
+                        trash_target: trash_target.flatten(),
                         file,
                     }
                 })
                 .collect();
-            Ok(Update::Rows(rows, status))
+            Ok(Update::ReviewRows {
+                rows,
+                subfolders,
+                status,
+            })
         },
     );
 }
@@ -637,7 +687,12 @@ fn run_job(
         };
         view.task.take();
         match result {
-            Ok(Ok(Update::Rows(rows, status))) => {
+            Ok(Ok(Update::ReviewRows {
+                rows,
+                subfolders,
+                status,
+            })) => {
+                folders::show_subfolders(&view, subfolders);
                 replace_rows(&view, rows);
                 view.status.set_label(&status);
             }
@@ -715,6 +770,7 @@ fn update_controls(view: &ReviewView) {
     view.review_count
         .set_label(&format!("Showing {visible} of {total}"));
     view.sidebar.set_sensitive(idle);
+    view.subfolders.set_sensitive(idle);
     view.select_folders.set_sensitive(
         !view.folders.borrow().is_empty() || (kept && !view.kept_folders.borrow().paths.is_empty()),
     );

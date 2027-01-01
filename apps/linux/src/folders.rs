@@ -3,7 +3,7 @@ use adw::prelude::*;
 use gtk::glib;
 use std::collections::{BTreeSet, HashSet};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use unclutter_core::Folder;
 
@@ -32,6 +32,64 @@ pub fn defaults() -> Vec<Folder> {
 
 pub fn folder_path(folder: &Folder) -> PathBuf {
     PathBuf::from(std::ffi::OsString::from_vec(folder.path.clone()))
+}
+
+pub fn display_path(path: &Path) -> String {
+    match path.strip_prefix(glib::home_dir()) {
+        Ok(relative) if relative.as_os_str().is_empty() => "~".into(),
+        Ok(relative) => format!("~/{}", relative.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
+
+pub fn show_subfolders(view: &Rc<ReviewView>, paths: BTreeSet<PathBuf>) {
+    while let Some(row) = view.subfolder_list.first_child() {
+        view.subfolder_list.remove(&row);
+    }
+    view.subfolders.set_visible(!paths.is_empty());
+    let saved = view.folders.borrow();
+    for path in paths {
+        let path_bytes = path.as_os_str().as_bytes().to_vec();
+        let already_enabled = saved
+            .iter()
+            .any(|folder| folder.path == path_bytes && folder.enabled);
+        let name = display_path(&path);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.set_margin_top(4);
+        row.set_margin_bottom(4);
+        row.set_tooltip_text(Some(&path.to_string_lossy()));
+        let label = gtk::Label::builder()
+            .label(&name)
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::Start)
+            .hexpand(true)
+            .build();
+        let add = gtk::Button::with_label(if already_enabled {
+            "In Review"
+        } else {
+            "Add to Review"
+        });
+        add.set_sensitive(!already_enabled);
+        let action = add.label().unwrap_or_default();
+        add.update_property(&[gtk::accessible::Property::Label(&format!(
+            "{action} ({name})"
+        ))]);
+        let weak_view = Rc::downgrade(view);
+        add.connect_clicked(move |_| {
+            if let Some(view) = weak_view.upgrade() {
+                set_enabled(&view, path_bytes.clone(), true);
+            }
+        });
+        row.append(&gtk::Image::from_icon_name("folder-symbolic"));
+        row.append(&label);
+        row.append(&add);
+        let item = gtk::ListBoxRow::builder()
+            .activatable(false)
+            .selectable(false)
+            .child(&row)
+            .build();
+        view.subfolder_list.append(&item);
+    }
 }
 
 #[derive(Default)]
@@ -531,6 +589,50 @@ mod tests {
                 .unwrap();
         assert!(reopened_list.row_at_index(1).is_some());
         assert!(reopened_list.row_at_index(2).is_none());
+        let child = root.0.join("Downloads/Project");
+        fs::create_dir(&child).unwrap();
+        fs::create_dir(child.join("Nested")).unwrap();
+        let subfolders = find_widget(reopened.upcast_ref(), &|widget| {
+            widget.is::<gtk::Expander>()
+        })
+        .and_downcast::<gtk::Expander>()
+        .unwrap();
+        assert!(!subfolders.is_visible());
+        let downloads = reopened_list
+            .row_at_index(0)
+            .unwrap()
+            .child()
+            .unwrap()
+            .first_child()
+            .and_downcast::<gtk::CheckButton>()
+            .unwrap();
+        downloads.set_active(true);
+        wait_until(|| subfolders.is_visible() && subfolders.is_sensitive());
+        let add = find_widget(subfolders.upcast_ref(), &|widget| {
+            widget
+                .downcast_ref::<gtk::Button>()
+                .is_some_and(|button| button.label().as_deref() == Some("Add to Review"))
+        })
+        .and_downcast::<gtk::Button>()
+        .unwrap();
+        assert_eq!(list_in_db().len(), 2);
+        assert!(reopened_list.row_at_index(2).is_none());
+        add.emit_clicked();
+        wait_until(|| subfolders.is_visible() && subfolders.is_sensitive());
+        assert!(reopened_list.row_at_index(2).is_some());
+        assert!(
+            list_in_db()
+                .iter()
+                .any(|folder| folder.path == child.as_os_str().as_bytes() && folder.enabled)
+        );
+        assert!(
+            find_widget(subfolders.upcast_ref(), &|widget| {
+                widget.downcast_ref::<gtk::Label>().is_some_and(|label| {
+                    label.label().as_str() == display_path(&child.join("Nested"))
+                })
+            })
+            .is_some()
+        );
         reopened.close();
     }
 

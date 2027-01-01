@@ -701,7 +701,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "unclutter"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "gio",
  "gtk4",
@@ -712,14 +712,14 @@ dependencies = [
 
 [[package]]
 name = "unclutter-core"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "rusqlite",
 ]
 
 [[package]]
 name = "unclutter-platform-linux"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "gio",
  "unclutter-core",

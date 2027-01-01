@@ -145,7 +145,7 @@ mod tests {
                     filename: filename.into(),
                     folder: None,
                 },
-                details: None,
+                details: (key == 1).then(|| "~/Downloads".into()),
                 tooltip: filename.into(),
                 trash_target: None,
             }));
@@ -187,6 +187,11 @@ mod tests {
             checkbox_bounds.x()
         );
         assert!(header_bounds.y() < checkbox_bounds.y());
+        let text = check.next_sibling().and_downcast::<gtk::Box>().unwrap();
+        let caption = text.last_child().and_downcast::<gtk::Label>().unwrap();
+        assert_eq!(caption.label(), "~/Downloads");
+        assert!(caption.is_visible());
+        assert!(caption.has_css_class("caption"));
 
         check.set_active(true);
         assert!(selection.is_selected(0));
