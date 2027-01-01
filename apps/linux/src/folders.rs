@@ -582,7 +582,19 @@ mod tests {
         assert!(list_in_db().iter().all(|folder| !folder.enabled));
         window.close();
 
+        {
+            let mut state = open_state(&database).unwrap();
+            let batch = state
+                .begin_trash_batch([b"interrupted".as_slice()])
+                .unwrap();
+            state.start_trash_item(batch, 0).unwrap();
+        }
         let reopened = build_window(&app, database.clone(), defaults);
+        let notice = find_widget(reopened.upcast_ref(), &|widget| widget.is::<adw::Banner>())
+            .and_downcast::<adw::Banner>()
+            .unwrap();
+        assert!(notice.is_revealed());
+        assert!(notice.title().contains("Files with unknown outcomes: 1"));
         let reopened_list =
             find_widget(reopened.upcast_ref(), &|widget| widget.is::<gtk::ListBox>())
                 .and_downcast::<gtk::ListBox>()

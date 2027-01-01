@@ -26,6 +26,8 @@ When multiple folders are checked, Review shows the source folder below each fil
 
 The app uses creation time as an estimate of arrival. When creation time is unavailable, it measures age from the first time Unclutter sees a file it can identify. It stores folder choices, check states, and keep decisions in `$XDG_STATE_HOME/unclutter/state.sqlite3`, which defaults to `~/.local/state/unclutter/state.sqlite3`.
 
+If a Trash operation is interrupted, reopening Unclutter reports how many files it never attempted and how many have an unknown outcome. The review queue is rebuilt from the checked folders, and any further move requires a new confirmation.
+
 Run the workspace tests with `cargo test --workspace --locked`.
 
 ## Contributions

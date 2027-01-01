@@ -126,17 +126,25 @@ fn build_window(
         .default_height(450)
         .build();
 
-    let (settings, saved_folders, status) = match open_state(&database).and_then(|mut state| {
-        state.seed_default_folders(&defaults)?;
-        Ok((state.settings()?, state.folders()?))
-    }) {
-        Ok((settings, saved_folders)) => (settings, saved_folders, String::new()),
-        Err(error) => (
-            Settings::default(),
-            defaults,
-            format!("Couldn’t load saved settings. {error}"),
-        ),
-    };
+    let (settings, saved_folders, status, trash_notice) =
+        match open_state(&database).and_then(|mut state| {
+            state.seed_default_folders(&defaults)?;
+            let settings = state.settings()?;
+            let saved_folders = state.folders()?;
+            let trash_notice = trash::recover(&database, &mut state)
+                .unwrap_or_else(|error| Some(format!("Couldn’t check the Trash journal. {error}")));
+            Ok((settings, saved_folders, trash_notice))
+        }) {
+            Ok((settings, saved_folders, trash_notice)) => {
+                (settings, saved_folders, String::new(), trash_notice)
+            }
+            Err(error) => (
+                Settings::default(),
+                defaults,
+                format!("Couldn’t load saved settings. {error}"),
+                None,
+            ),
+        };
     let rows = gio::ListStore::new::<glib::BoxedAnyObject>();
     let folder_list = gtk::ListBox::new();
     folder_list.set_selection_mode(gtk::SelectionMode::None);
@@ -290,6 +298,13 @@ fn build_window(
     content.append(&timing);
     content.append(&review_filters);
     content.append(&view.kept_filters.bar);
+    if let Some(notice) = trash_notice {
+        let banner = adw::Banner::new(&notice);
+        banner.set_button_label(Some("Dismiss"));
+        banner.connect_button_clicked(|banner| banner.set_revealed(false));
+        banner.set_revealed(true);
+        content.append(&banner);
+    }
     content.append(&view.status);
     view.subfolders.set_child(Some(
         &gtk::ScrolledWindow::builder()

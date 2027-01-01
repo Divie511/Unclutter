@@ -2,10 +2,13 @@ use super::{ReviewView, Update, now, run_job, selected_rows, update_controls};
 use crate::rows::QueueRow;
 use adw::prelude::*;
 use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
-use unclutter_core::{FileObservation, ReviewFile, State, StateResult};
+use unclutter_core::{FileObservation, ReviewFile, State, StateResult, TrashOutcome};
 use unclutter_platform_linux::TrashTarget;
 
 struct Selection {
@@ -42,15 +45,47 @@ pub fn confirm(window: &adw::ApplicationWindow, view: &Rc<ReviewView>) {
         };
         view.confirming_trash.set(false);
         if matches!(response, Ok(1)) {
+            let database = view.database.clone();
             run_job(
                 &view,
                 "Moving files to Trash…",
-                move |state, cancellable| trash_selection(state, selected, now()?, cancellable),
+                move |state, cancellable| {
+                    let _lock = lock_trash(&database)?;
+                    trash_selection(state, selected, now()?, cancellable)
+                },
             );
         } else {
             update_controls(&view);
         }
     });
+}
+
+fn lock_trash(database: &Path) -> StateResult<File> {
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(database.with_extension("trash.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err("Another Trash operation is in progress.".into())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn recover(database: &Path, state: &mut State) -> StateResult<Option<String>> {
+    let _lock = lock_trash(database)?;
+    let recovery = state.recover_trash_journal()?;
+    if recovery.unknown == 0 && recovery.not_attempted == 0 {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "A Trash operation was interrupted. Files with unknown outcomes: {}. Files not attempted: {}.",
+        recovery.unknown, recovery.not_attempted
+    )))
 }
 
 fn confirmation_dialog(count: usize) -> gtk::AlertDialog {
@@ -103,23 +138,40 @@ fn trash_selection(
     let count = selected.len();
     let mut moved = Vec::new();
     let mut failures = Vec::new();
-    for item in selected {
+    let batch = state.begin_trash_batch(selected.iter().map(|item| item.file.key.as_slice()))?;
+    for (position, item) in selected.into_iter().enumerate() {
         if cancellable.is_cancelled() {
+            state.cancel_queued_trash_items(batch)?;
             break;
         }
-        let result = match item.target {
-            None => Err("Trash could not be verified for this file.".into()),
+        let target = match item.target {
+            None => Err("Trash could not be verified for this file."),
             Some(target) if !enabled.contains(target.folder().as_os_str().as_bytes()) => {
-                Err("The folder is no longer checked.".into())
+                Err("The folder is no longer checked.")
             }
             Some(_) if !eligible.contains(&item.file.key) => {
-                Err("The file is no longer in the review queue.".into())
+                Err("The file is no longer in the review queue.")
             }
-            Some(target) => target
-                .move_to_trash(cancellable)
-                .map_err(|error| error.to_string()),
+            Some(target) => Ok(target),
         };
 
+        let result = match target {
+            Ok(target) => {
+                state.start_trash_item(batch, position)?;
+                let result = target.move_to_trash(cancellable);
+                let outcome = if result.is_ok() {
+                    TrashOutcome::Moved
+                } else {
+                    TrashOutcome::Failed
+                };
+                state.finish_trash_item(batch, position, outcome)?;
+                result.map_err(|error| error.to_string())
+            }
+            Err(reason) => {
+                state.finish_trash_item(batch, position, TrashOutcome::Skipped)?;
+                Err(reason.into())
+            }
+        };
         match result {
             Ok(()) => moved.push(item.file),
             Err(reason) if failures.len() < 3 => {
@@ -183,7 +235,8 @@ mod tests {
 
         let cancellable = gio::Cancellable::new();
         let mut scan = scan_folder(&source, &cancellable).unwrap();
-        let mut state = State::open(&fixture.join("state.sqlite3")).unwrap();
+        let database = fixture.join("state.sqlite3");
+        let mut state = State::open(&database).unwrap();
         state
             .set_folder_enabled(source.as_os_str().as_bytes(), true)
             .unwrap();
@@ -241,5 +294,23 @@ mod tests {
             fs::read_to_string(source.join("valid.txt")).unwrap(),
             "test file"
         );
+
+        let _lock = lock_trash(&database).unwrap();
+        let batch = state
+            .begin_trash_batch([b"handed-off".as_slice(), b"never-handed-off"])
+            .unwrap();
+        state.start_trash_item(batch, 0).unwrap();
+        let mut reopened = State::open(&database).unwrap();
+        assert!(recover(&database, &mut reopened).is_err());
+        drop(_lock);
+        drop(state);
+
+        let notice = recover(&database, &mut reopened).unwrap().unwrap();
+        assert!(notice.contains("Files with unknown outcomes: 1"));
+        assert!(notice.contains("Files not attempted: 1"));
+        assert!(recover(&database, &mut reopened).unwrap().is_none());
+        assert!(source.join("valid.txt").is_file());
+        assert!(source.join("changed.txt").is_file());
+        assert!(source.join("kept.txt").is_file());
     }
 }

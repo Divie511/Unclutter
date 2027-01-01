@@ -7,6 +7,9 @@ use std::num::NonZeroU16;
 use std::path::Path;
 use std::time::Duration;
 
+mod trash_journal;
+pub use trash_journal::{TrashBatch, TrashOutcome, TrashRecovery};
+
 pub type StateResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub struct Settings {
@@ -54,7 +57,10 @@ impl State {
 
     fn initialize(mut db: Connection) -> StateResult<Self> {
         db.busy_timeout(Duration::from_millis(750))?;
-        if db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? != 3 {
+        const SCHEMA_VERSION: u32 = 4;
+        if db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?
+            != SCHEMA_VERSION
+        {
             let migration = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let version =
                 migration.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
@@ -75,7 +81,7 @@ impl State {
                         expiry INTEGER CHECK (expiry >= 0)
                     );",
                 )?,
-                1..=3 => {}
+                1..=SCHEMA_VERSION => {}
                 version => {
                     return Err(format!("Unsupported settings database version {version}.").into());
                 }
@@ -105,8 +111,11 @@ impl State {
                      ALTER TABLE folders ADD COLUMN removed INTEGER NOT NULL DEFAULT 0
                          CHECK (removed IN (0, 1));",
                 )?;
-                migration.pragma_update(None, "user_version", 3)?;
             }
+            if version < 4 {
+                migration.execute_batch(trash_journal::SCHEMA)?;
+            }
+            migration.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             migration.commit()?;
         }
         Ok(Self { db })

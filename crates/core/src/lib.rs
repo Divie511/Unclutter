@@ -4,7 +4,9 @@ use std::time::Duration;
 
 mod state;
 
-pub use state::{Folder, Keep, KeptFile, Settings, State, StateResult};
+pub use state::{
+    Folder, Keep, KeptFile, Settings, State, StateResult, TrashBatch, TrashOutcome, TrashRecovery,
+};
 
 pub const DEFAULT_REVIEW_DAYS: u16 = 30;
 pub const DEFAULT_KEEP_DAYS: u16 = 30;
