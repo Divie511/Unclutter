@@ -29,6 +29,7 @@ The app uses creation time as an estimate of arrival. When creation time is unav
 If a Trash operation is interrupted, reopening Unclutter reports how many files it never attempted and how many have an unknown outcome. The review queue is rebuilt from the checked folders, and any further move requires a new confirmation.
 
 Run the workspace tests with `cargo test --workspace --locked`.
+Run the Linux Trash integration test with `bash scripts/test-linux-trash.sh`. It uses GIO, GVfs, D-Bus, and disposable files on both the checkout’s filesystem and a writable mount without Trash support. It uses `/dev/shm` for the second mount by default. Set `UNCLUTTER_NO_TRASH_BASE` to use a different one.
 
 ## Contributions
 

@@ -165,7 +165,13 @@ fn trash_selection(
                     TrashOutcome::Failed
                 };
                 state.finish_trash_item(batch, position, outcome)?;
-                result.map_err(|error| error.to_string())
+                result.map_err(|error| {
+                    if error.matches(gio::IOErrorEnum::NotSupported) {
+                        "This location doesn’t support the system Trash.".into()
+                    } else {
+                        error.to_string()
+                    }
+                })
             }
             Err(reason) => {
                 state.finish_trash_item(batch, position, TrashOutcome::Skipped)?;
@@ -217,40 +223,75 @@ mod tests {
 
     #[test]
     #[ignore = "requires a disposable directory and an isolated XDG_DATA_HOME"]
-    fn moves_only_eligible_unchanged_files_into_system_trash() {
+    fn restores_from_system_trash_and_preserves_failed_batch_items() {
         use std::fs;
         use std::path::PathBuf;
+        use std::process::Command;
         use unclutter_core::Keep;
         use unclutter_platform_linux::scan_folder;
 
         let fixture = PathBuf::from(std::env::var_os("UNCLUTTER_TRASH_TEST_ROOT").unwrap());
+        let unsupported =
+            PathBuf::from(std::env::var_os("UNCLUTTER_TRASH_TEST_UNSUPPORTED").unwrap());
         let data_home = gtk::glib::user_data_dir();
         assert_eq!(data_home, fixture.join("data"));
         assert_ne!(data_home, gtk::glib::home_dir().join(".local/share"));
         let source = fixture.join("source");
         fs::create_dir(&source).unwrap();
-        for name in ["valid.txt", "changed.txt", "kept.txt"] {
+        let valid_name = format!("{}.txt", fixture.file_name().unwrap().to_str().unwrap());
+        for name in [valid_name.as_str(), "changed.txt", "kept.txt"] {
             fs::write(source.join(name), "test file").unwrap();
         }
 
         let cancellable = gio::Cancellable::new();
+        let unsupported_file = unsupported.join("unsupported.txt");
+        fs::write(&unsupported_file, "outside Trash support").unwrap();
+        let info = gio::File::for_path(&unsupported_file)
+            .query_info(
+                "access::can-trash",
+                gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                Some(&cancellable),
+            )
+            .unwrap();
+        assert!(info.has_attribute("access::can-trash"));
+        assert!(
+            !info.boolean("access::can-trash"),
+            "use a mount without Trash"
+        );
+
         let mut scan = scan_folder(&source, &cancellable).unwrap();
+        let mut unsupported_scan = scan_folder(&unsupported, &cancellable).unwrap();
+        scan.files.append(&mut unsupported_scan.files);
+        scan.trash_targets.extend(unsupported_scan.trash_targets);
         let database = fixture.join("state.sqlite3");
         let mut state = State::open(&database).unwrap();
+        for path in [&source, &unsupported] {
+            state
+                .set_folder_enabled(path.as_os_str().as_bytes(), true)
+                .unwrap();
+        }
+        let first_scan = now().unwrap();
+        let review_days = state.settings().unwrap().review_days;
         state
-            .set_folder_enabled(source.as_os_str().as_bytes(), true)
+            .review(
+                scan.files
+                    .iter()
+                    .map(|file| FileObservation {
+                        file: file.file.clone(),
+                        created_at: file.created_at,
+                    })
+                    .collect(),
+                first_scan,
+                review_days,
+            )
             .unwrap();
-        let scan_time = now().unwrap() + Duration::from_secs(31 * 86_400);
-        let selected: Vec<_> = scan
+        let scan_time = first_scan + Duration::from_secs(31 * 86_400);
+        let mut selected: Vec<_> = scan
             .files
             .into_iter()
             .map(|observation| {
                 let file = observation.file.unwrap();
                 let target = scan.trash_targets.remove(&file.key).unwrap();
-                assert!(
-                    target.created_at().is_some(),
-                    "fixture filesystem must support creation time"
-                );
                 if file.filename == "kept.txt" {
                     state
                         .keep(std::slice::from_ref(&file), Keep::Permanent, scan_time)
@@ -262,6 +303,8 @@ mod tests {
                 }
             })
             .collect();
+        // A backend rejection must leave the following eligible item actionable.
+        selected.sort_by_key(|item| item.file.filename != "unsupported.txt");
         fs::write(source.join("changed.txt"), "edited after scanning").unwrap();
 
         let Update::Removed(moved, status) =
@@ -270,29 +313,62 @@ mod tests {
             panic!("expected a Trash batch result");
         };
         assert_eq!(moved.len(), 1, "{status}");
-        assert_eq!(moved[0].filename, "valid.txt");
-        assert!(status.contains("Couldn’t move: 2"));
+        assert_eq!(moved[0].filename, valid_name);
+        assert!(status.contains("Couldn’t move: 3"), "{status}");
+        assert!(
+            status.contains("unsupported.txt: This location doesn’t support the system Trash."),
+            "{status}"
+        );
+        assert_eq!(
+            fs::read_to_string(&unsupported_file).unwrap(),
+            "outside Trash support"
+        );
         assert!(source.join("changed.txt").is_file());
         assert!(source.join("kept.txt").is_file());
 
-        let trashed = data_home.join("Trash/files/valid.txt");
-        assert!(!source.join("valid.txt").exists());
+        let original = source.join(&valid_name);
+        let trashed = data_home.join("Trash/files").join(&valid_name);
+        let info_path = data_home
+            .join("Trash/info")
+            .join(format!("{valid_name}.trashinfo"));
+        assert!(!original.exists());
         assert_eq!(fs::read_to_string(&trashed).unwrap(), "test file");
-        let info = fs::read_to_string(data_home.join("Trash/info/valid.txt.trashinfo")).unwrap();
+        let info = fs::read_to_string(&info_path).unwrap();
         let encoded_path = info
             .lines()
             .find_map(|line| line.strip_prefix("Path="))
             .unwrap();
         let restored_path =
             gtk::glib::uri_unescape_string(encoded_path, gtk::glib::GStr::NONE).unwrap();
-        assert_eq!(
-            restored_path.as_str(),
-            source.join("valid.txt").to_str().unwrap()
+        assert_eq!(restored_path.as_str(), original.to_str().unwrap());
+        let restore = Command::new("gio")
+            .args(["trash", "--restore", &format!("trash:///{valid_name}")])
+            .output()
+            .unwrap();
+        assert!(
+            restore.status.success(),
+            "{}",
+            String::from_utf8_lossy(&restore.stderr)
         );
-        fs::rename(trashed, source.join("valid.txt")).unwrap();
-        assert_eq!(
-            fs::read_to_string(source.join("valid.txt")).unwrap(),
-            "test file"
+        assert_eq!(fs::read_to_string(&original).unwrap(), "test file");
+        assert!(!trashed.exists());
+        assert!(!info_path.exists());
+
+        let restored_scan = scan_folder(&source, &cancellable).unwrap();
+        let refreshed = state
+            .review(restored_scan.files, scan_time, review_days)
+            .unwrap();
+        assert!(
+            refreshed
+                .files
+                .iter()
+                .any(|file| file.filename == valid_name)
+        );
+        assert!(
+            !refreshed
+                .files
+                .iter()
+                .any(|file| file.filename == "kept.txt")
         );
 
         let _lock = lock_trash(&database).unwrap();
@@ -309,7 +385,7 @@ mod tests {
         assert!(notice.contains("Files with unknown outcomes: 1"));
         assert!(notice.contains("Files not attempted: 1"));
         assert!(recover(&database, &mut reopened).unwrap().is_none());
-        assert!(source.join("valid.txt").is_file());
+        assert!(original.is_file());
         assert!(source.join("changed.txt").is_file());
         assert!(source.join("kept.txt").is_file());
     }
