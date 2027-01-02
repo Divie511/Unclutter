@@ -5,6 +5,9 @@ use std::num::NonZeroU16;
 use std::path::Path;
 use unclutter_core::{MAX_DAYS, Settings, State};
 
+#[cfg(windows)]
+mod review;
+
 const WINDOWS_LOCATOR: &[u8] = b"windows-utf16-v1\0";
 
 #[derive(Deserialize)]
@@ -20,6 +23,9 @@ struct Envelope<'a> {
 enum Command {
     ProtocolInfo,
     KnownFolders,
+    ScanReview {
+        database_path: String,
+    },
     GetSettings {
         database_path: String,
     },
@@ -42,6 +48,7 @@ enum Command {
     },
 }
 
+#[derive(Debug)]
 pub(super) struct Error {
     code: &'static str,
     message: String,
@@ -96,6 +103,7 @@ fn dispatch(input: &[u8]) -> Result<Value, Error> {
             "max_request_bytes": MAX_REQUEST_BYTES,
         })),
         Command::KnownFolders => known_folders(),
+        Command::ScanReview { database_path } => scan_review(&database_path),
         Command::GetSettings { database_path } => {
             let settings = open(&database_path)?.settings().map_err(Error::storage)?;
             Ok(json!({
@@ -204,6 +212,19 @@ fn decode_locator(locator: &[u8]) -> Option<Vec<u16>> {
     remainder
         .is_empty()
         .then(|| units.iter().map(|unit| u16::from_le_bytes(*unit)).collect())
+}
+
+#[cfg(windows)]
+fn scan_review(database_path: &str) -> Result<Value, Error> {
+    review::scan(&mut open(database_path)?)
+}
+
+#[cfg(not(windows))]
+fn scan_review(_database_path: &str) -> Result<Value, Error> {
+    Err(Error::new(
+        "unsupported_platform",
+        "Windows file scanning requires Windows.",
+    ))
 }
 
 #[cfg(windows)]

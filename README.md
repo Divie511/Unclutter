@@ -31,6 +31,10 @@ If a Trash operation is interrupted, reopening Unclutter reports how many files 
 Run the workspace tests with `cargo test --workspace --locked`.
 Run the Linux Trash integration test with `bash scripts/test-linux-trash.sh`. It uses GIO, GVfs, D-Bus, and disposable files on both the checkout’s filesystem and a writable mount without Trash support. It uses `/dev/shm` for the second mount by default. Set `UNCLUTTER_NO_TRASH_BASE` to use a different one.
 
+## Windows developer preview
+
+Build the WinUI review queue on Windows 11 x64 with the [Windows developer instructions](apps/windows/README.md).
+
 ## Contributions
 
 Code written with assistance from OpenAI Codex.
