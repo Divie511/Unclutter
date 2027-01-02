@@ -1,5 +1,11 @@
 [workspace]
-members = ["apps/linux", "crates/core", "crates/platform-linux"]
+members = [
+    "apps/linux",
+    "crates/core",
+    "crates/ffi",
+    "crates/platform-linux",
+    "crates/platform-windows",
+]
 resolver = "3"
 
 [workspace.package]
@@ -10,3 +16,4 @@ edition = "2024"
 gio = { version = "0.22", features = ["v2_70"] }
 unclutter-core = { path = "crates/core" }
 unclutter-platform-linux = { path = "crates/platform-linux" }
+unclutter-platform-windows = { path = "crates/platform-windows" }

@@ -1,0 +1,15 @@
+[package]
+name = "unclutter-ffi"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+unclutter-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+unclutter-platform-windows.workspace = true
